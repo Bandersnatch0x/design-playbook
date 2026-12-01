@@ -41,11 +41,17 @@ const state = {
   canvasHistory: { canUndo: false, canRedo: false },
   canvasInstances: new Map(),
   canvasQueue: [],
+  // 已确认丢弃、但尚未随导航落定的命令。它们留在队列里维持本地镜像与
+  // 打开失败后的可重试性，但在集合里期间不参与任何保存批次。
+  canvasDiscardHold: new Set(),
   canvasSaveState: "idle",
   canvasInFlight: null,
   // 显式丢弃推进这个代号：丢弃前发出的请求即使失败，也不能把命令回填成
   // 一份新的草稿。
   canvasDraftEpoch: 0,
+  // 每次排入本地命令都推进这个序号，供“发出时的快照”判断其后是否又有
+  // 编辑。它不参与读取时效，也不改变请求协议。
+  canvasEditSerial: 0,
   // 会话失效后必须离场的草稿仍是本页内存里的内容：归属不依赖面板是否可见。
   retainedCanvasDraft: null,
   navigationBlocked: false,
@@ -604,6 +610,20 @@ function liveReadScope(family) {
       // 画布详情由本族序号区分同一项目的不同画布，不需要再比 detailId。
     case "canvas-detail":
       return readScope(state.canvasProject);
+    case "canvas-context":
+      // 上下文操作还属于发起时的画布；画板与选中对象由调用方另行比较。
+      return readScope(
+        state.canvasProject,
+        state.canvas ? state.canvas.canvasId : null
+      );
+    case "canvas-preview":
+      // 预览描述的是某张画布的某个画板。
+      return readScope(
+        state.canvasProject,
+        state.canvas
+          ? `${state.canvas.canvasId}::${state.canvasBoardId || ""}`
+          : null
+      );
     case "snapshots":
       return readScope(
         state.canvasProject,
@@ -982,6 +1002,9 @@ function discardOrphanedPanels() {
 }
 
 function syncWorkspaceHome() {
+  // 会话终态后没有任何工作区入口可以回来：迟到的面板清理链也不能恢复
+  // 标题、总览或欢迎区。
+  if (state.sessionFailed) return;
   const project = currentProject();
   const anyOpen = workspacePanels().some((panel) => !panel.hidden);
   elements.workspaceHeader.hidden = !project;
@@ -1235,6 +1258,10 @@ let projectsLoadSeq = 0;
 // 列表序号只排列表自己的先后；导航代次记录“本页已落到哪个项目”。一次
 // 读取启动后若发生了显式切换，它的旧快照不能再把当前项目回退。
 let navigationEpoch = 0;
+// 显式打开也有自己的序号：两个打开同时在途时，只有最后发起的那个能决定
+// 本页落到哪里。更早的回包携带它被处理时刻的旧总览，必须让服务端事实
+// 重新说话，而不是让旧快照把当前项目回退。
+let projectOpenSeq = 0;
 
 async function loadProjects() {
   const seq = (projectsLoadSeq += 1);
@@ -1244,7 +1271,7 @@ async function loadProjects() {
     if (seq !== projectsLoadSeq) return;
     if (navigationAtStart !== navigationEpoch) return;
     if (state.sessionFailed) return;
-    await applyProjectOverview(payload);
+    await applyProjectOverview(payload, { readToken: seq });
     projectsLoaded = true;
   } catch (error) {
     if (handleSessionFailure(error, { global: true })) return;
@@ -1271,6 +1298,9 @@ async function onProbe(event) {
   elements.probeButton.disabled = true;
   try {
     const payload = await probeFolder(elements.projectPath.value);
+    // 探活成功也可能晚于会话终态：终态页面没有登记入口，迟到的成功不得
+    // 重开 candidate 或把焦点从会话说明上挪走。
+    if (state.sessionFailed) return;
     state.candidate = payload.candidate;
     elements.candidatePath.textContent = payload.candidate.canonicalPath;
     elements.candidateIdentity.textContent = payload.candidate.directoryIdentity;
@@ -1372,11 +1402,15 @@ function closeWorkspacePanels({ keepCanvasDraft = false } = {}) {
   } else {
     clearCanvasTimers();
   }
+  // 面板已经离场：挂起丢弃的集合不能跟着下一份草稿继续生效。
+  state.canvasDiscardHold.clear();
   state.canvasProject = null;
   state.context = null;
   state.contextProjectId = null;
   state.workProject = null;
   state.workSelectedId = null;
+  // 详情属于打开它的项目；面板离场后它不能在新的项目面板里重新出现。
+  renderWorkDetail(null);
   state.ownerProject = null;
   state.lifeProject = null;
   state.proposalsProject = null;
@@ -1393,6 +1427,61 @@ function closeProjectPanels() {
     (panel) => panel !== elements.settingsPanel && !panel.hidden
   );
   if (openProjectPanel) closeWorkspacePanels();
+  clearProjectPayloads();
+}
+
+// 项目切换后，旧项目的列表、详情和操作对象都不能再以新项目的名义显示或
+// 参与请求；设置面板不属于项目，保持原样。画布草稿只在没有未保存编辑时
+// 随视图一起清；有草稿时保留完整归属，不能为了消残影丢编辑。
+function clearProjectPayloads() {
+  state.assetsProject = null;
+  state.documentProject = null;
+  state.documentAsset = null;
+  state.documentBuffer = null;
+  state.tokensProject = null;
+  state.tokensAsset = null;
+  state.tokensBuffer = null;
+  state.workProject = null;
+  state.workSelectedId = null;
+  state.workRequests = [];
+  state.context = null;
+  state.contextProjectId = null;
+  state.assets = [];
+  state.selectedAssetId = null;
+  state.selectedAsset = null;
+  elements.assetItems.textContent = "";
+  elements.assetDetail.hidden = true;
+  // 新项目的读取尚未开始：空状态说明会在读取成功后才成立。
+  elements.assetsEmpty.hidden = true;
+  elements.assetsError.hidden = true;
+  elements.assetPreviewFrame.hidden = true;
+  elements.assetPreviewFrame.removeAttribute("src");
+  elements.assetPreviewNote.textContent = "";
+  elements.workList.textContent = "";
+  elements.workError.hidden = true;
+  renderWorkDetail(null);
+  renderContext(null);
+  renderWorkContextNote();
+  if (canvasHasUnsavedEdits()) return;
+  // 上下文输入和它的错误属于旧项目的画布，不能留给新项目的面板。
+  elements.contextFiles.value = "";
+  elements.contextError.hidden = true;
+  elements.contextError.textContent = "";
+  elements.canvasName.value = "";
+  state.canvases = [];
+  state.canvasProject = null;
+  state.canvas = null;
+  state.canvasDocument = null;
+  state.canvasBoardId = null;
+  state.canvasSelection = [];
+  state.canvasHistory = { canUndo: false, canRedo: false };
+  state.canvasInstances = new Map();
+  state.canvasView = { scale: 1, x: 0, y: 0 };
+  state.snapshots = [];
+  elements.canvasError.hidden = true;
+  elements.canvasError.textContent = "";
+  clearCanvasView();
+  setCanvasSaveState("idle");
 }
 
 // 画布编辑为它面板所在的项目排队，而切换会关闭面板并让下一次加载清空队列。
@@ -1418,6 +1507,7 @@ function releaseCanvasDraft() {
   // 丢弃之后的页面状态。
   state.canvasDraftEpoch += 1;
   state.canvasQueue = [];
+  state.canvasDiscardHold.clear();
   state.retainedCanvasDraft = null;
   state.canvasInFlight = null;
   clearCanvasTimers();
@@ -1509,6 +1599,29 @@ async function canvasEntryAllowed(label) {
   return true;
 }
 
+// 丢弃确认的落点。成功时把确认过的命令移出队列；失败时把它们放回队首，
+// 让草稿继续可重试。两条路径都清掉“不可发送”标记，避免上一轮的确认被
+// 下一次打开错误地继承。
+function resolveCanvasDiscard({ restore }) {
+  const held = state.canvasQueue.filter((command) =>
+    state.canvasDiscardHold.has(command)
+  );
+  if (restore) {
+    state.canvasQueue = [
+      ...held,
+      ...state.canvasQueue.filter(
+        (command) => !state.canvasDiscardHold.has(command)
+      ),
+    ];
+  } else {
+    state.canvasQueue = state.canvasQueue.filter(
+      (command) => !state.canvasDiscardHold.has(command)
+    );
+  }
+  state.canvasDiscardHold.clear();
+  if (!restore && state.canvasQueue.length === 0) releaseCanvasDraft();
+}
+
 async function setCurrentProject(project) {
   const changed = project.projectId !== state.currentProjectId;
   let discardConfirmed = false;
@@ -1518,7 +1631,18 @@ async function setCurrentProject(project) {
     const outcome = await confirmDraftLeave("切换项目");
     if (!outcome.proceed) return false;
     discardConfirmed = outcome.discarded;
+    if (discardConfirmed) {
+      // 确认只覆盖此刻已经排队的命令。它们留在队列里维持本地镜像和
+      // “打开失败后仍可重试”，但在本次导航落定前不进入任何保存批次。
+      for (const command of state.canvasQueue) {
+        state.canvasDiscardHold.add(command);
+      }
+    }
   }
+  // 只有真正会改变当前项目的打开才参与“最后一次打开”的排序。拒绝确认的
+  // 打开不推进序号，也不会留下无人结算的挂起命令。
+  const openSeq = changed ? (projectOpenSeq += 1) : null;
+  const navigationAtStart = navigationEpoch;
   try {
     const response = await api(ROUTES.projectAction(project.projectId, "open"), {
       method: "POST",
@@ -1531,17 +1655,57 @@ async function setCurrentProject(project) {
       },
     });
     if (state.sessionFailed) return false;
-    if (discardConfirmed) releaseCanvasDraft();
+    if (
+      (openSeq !== null && openSeq !== projectOpenSeq) ||
+      (navigationAtStart !== navigationEpoch && project.projectId !== state.currentProjectId)
+    ) {
+      // 更晚的显式打开或已落定的不同项目导航已经接管本页。旧回包不能
+      // 回退当前项目或打开旧面板，重新读取服务端现在的总览。
+      await loadProjects();
+      return false;
+    }
+    if (discardConfirmed) {
+      // 已发出的保存（可能包含确认后的新命令）先落定；等待期间防抖仍可能
+      // 再发一批，所以每一批都要等完。随后把确认时已经排队的那批命令移出
+      // 队列；余下的新编辑交给总览的既有结算/阻塞路径，不能在这里静默释放。
+      while (state.canvasInFlight) {
+        await state.canvasInFlight;
+        if (state.sessionFailed) return false;
+      }
+      resolveCanvasDiscard({ restore: false });
+    }
     const payload = response.result || response;
     let converged;
     if (Array.isArray(payload.projects)) {
       // 服务端总览是权威：并发变化时它可能点名另一个当前项目。
       converged = await applyProjectOverview(payload, { refresh: true });
     } else {
+      // 没有总览可结算时，确认之后的新编辑仍受保护：本页不冒充已收敛。
+      if (canvasHasUnsavedEdits()) {
+        state.serverCurrentProjectId = project.projectId;
+        state.navigationBlocked = true;
+        showNavigationBlocked(project.projectId);
+        return false;
+      }
       converged = commitProjectNavigation(project.projectId);
       refreshProjectList();
     }
     if (!converged) return false;
+    // 收敛到的项目可能不是请求的项目：服务端清空了当前项目，或已经落到
+    // 另一个项目。调用方只有在请求的项目真的成为当前项目时才能打开它的
+    // 面板，否则就是一个没有归属的幽灵面板。这不是静默失败：页内播报
+    // 收敛结果，否则点击项目行看起来像没有发生任何事。
+    if (state.currentProjectId !== project.projectId) {
+      const convergedProject = state.projects.find(
+        (item) => item.projectId === state.currentProjectId
+      );
+      announce(
+        convergedProject
+          ? `服务端当前项目已变为 ${convergedProject.name}，未打开 ${project.name} 的面板。`
+          : `服务端当前项目已被清除，未打开 ${project.name} 的面板。`
+      );
+      return false;
+    }
     // 切换成功，先前的错误不能继续读成这次切换也失败了。
     // `applyProjectOverview` 已经隐藏它。播报点名收敛后的当前项目：并发变化
     // 时服务端总览可能已经落到另一个项目，不能沿用请求时的名字。
@@ -1551,9 +1715,13 @@ async function setCurrentProject(project) {
     announce(`当前项目已切换到 ${current ? current.name : project.name}。`);
     return true;
   } catch (error) {
-    if (error.code === "conflict") await loadProjects();
     if (handleSessionFailure(error, { global: true })) return false;
     if (state.sessionFailed) return false;
+    // 旧打开的失败属于旧导航：它不能把错误画到已经切走的本页，也不能
+    // 抢走更晚打开所接管的挂起丢弃集合。
+    if (openSeq !== null && openSeq !== projectOpenSeq) return false;
+    if (discardConfirmed) resolveCanvasDiscard({ restore: true });
+    if (error.code === "conflict") await loadProjects();
     elements.listError.hidden = false;
     elements.listError.textContent = describeFailure(error, "切换项目");
     return false;
@@ -1585,7 +1753,8 @@ function showNavigationBlocked(serverProjectId) {
   const draftName = draft ? draft.name : "原项目";
   const conflict = state.canvasSaveState === "conflict";
   const writable = canvasProjectWritable();
-  const nextStep = conflict
+  // 已知不可写时重试与另存都会被服务端拒绝，说明不能继续引导这两条路。
+  const nextStep = conflict && writable
     ? "请用画布面板的另存分支保留草稿，或明确丢弃编辑后重新读取当前项目。"
     : writable
       ? "请用画布面板的重试保存草稿，或明确丢弃编辑后重新读取当前项目。"
@@ -1602,7 +1771,7 @@ function showNavigationBlocked(serverProjectId) {
 // R1/R2：列表读取与显式打开都经过这个过渡。有草稿时先尝试可写的原项目；
 // 失败就把本地项目、面板和草稿留在原位，并说明两边尚未收敛。它从不把旧项目
 // 写回服务端，也不会在重复读取时反复询问——重试和丢弃由既有入口决定。
-async function applyProjectOverview(payload, { refresh = false } = {}) {
+async function applyProjectOverview(payload, { refresh = false, readToken = null } = {}) {
   if (state.sessionFailed) return false;
   const navigationAtEntry = navigationEpoch;
   const serverCurrent = payload.currentProjectId || null;
@@ -1623,10 +1792,14 @@ async function applyProjectOverview(payload, { refresh = false } = {}) {
     state.navigationBlocked = true;
     showNavigationBlocked(serverCurrent);
   } else {
-    await flushCanvasQueue();
+    // 队列为空不等于已保存：在途请求与期间的新编辑都要先确认。
+    await settleCanvasWrites();
     if (state.sessionFailed) return false;
     // 等待提交期间若发生了显式切换，这份旧总览不能再覆盖它。
     if (navigationAtEntry !== navigationEpoch) return false;
+    // 更晚的列表读取一经发起，这份更早的列表快照就不能再提交或阻塞。
+    // 列表序号只排列表自己的先后，不会误杀其他读取族。
+    if (readToken !== null && readToken !== projectsLoadSeq) return false;
     if (!canvasHasUnsavedEdits()) {
       converged = commitProjectNavigation(serverCurrent);
     } else {
@@ -1721,10 +1894,14 @@ async function rebindProject(project) {
   if (path === null || path.trim() === "") return;
   try {
     const probed = await probeFolder(path.trim(), project.projectId);
+    // 会话在探活期间失效时，终态已经关闭了对话框并接管焦点；迟到的成功
+    // 不能再打开一个确认框。
+    if (state.sessionFailed) return;
     const confirmed = await askConfirm(
       `将 ${project.name} 重新绑定到：\n${probed.candidate.canonicalPath}\n` +
         `目录身份：${probed.candidate.directoryIdentity}\n\n确认继续？`
     );
+    if (state.sessionFailed) return;
     if (!confirmed) {
       announce("已取消重新绑定。");
       return;
@@ -1805,6 +1982,9 @@ async function openProposals(project) {
   elements.proposalsHeading.textContent = `变更提案 · ${project.name}`;
   elements.proposalsScope.textContent =
     `目录：${project.canonicalPath}（授权：${grantLabel(project.grantScopes)}）`;
+  // 先清空上一份列表：面板在读取返回前已经可见，旧项目的提案不能在这段
+  // 窗口里冒充新项目的内容。
+  elements.proposalItems.textContent = "";
   elements.proposalsPanel.hidden = false;
   elements.proposalsEmpty.hidden = true;
   elements.proposalsError.hidden = true;
@@ -2479,9 +2659,16 @@ function renderDocumentValidation(verdict, kind) {
   }
 }
 
-async function openDocument(asset) {
-  const project = state.assetsProject;
+async function openDocument(asset, project = state.assetsProject) {
   if (!project || !asset) return;
+  // 调用方可以绑定发起时的项目；本项目已不是当前资产目标时不打开，避免
+  // 把 A 的资产拼到 B 的路径上。
+  if (
+    !state.assetsProject ||
+    state.assetsProject.projectId !== project.projectId
+  ) {
+    return;
+  }
   prepareDocumentBuffer(project, asset);
   state.documentProject = project;
   state.documentAsset = asset;
@@ -2746,6 +2933,16 @@ async function renderInstance() {
 async function createDocument(kind) {
   const project = state.assetsProject;
   if (!project) return;
+  const label = kind === "page" ? "页面" : "组件";
+  // 创建应答只接管发起时的项目、面板与文档视图；期间换项目、关面板或
+  // 另开文档编辑，都只更新列表并播报，不能清掉新的目标。
+  const panelAtStart = panelEpoch(elements.assetsPanel);
+  const navigationAtStart = navigationEpoch;
+  const documentAtStart = {
+    projectId: state.documentProject ? state.documentProject.projectId : null,
+    assetId: state.documentAsset ? state.documentAsset.assetId : null,
+    epoch: panelEpoch(elements.documentPanel),
+  };
   const count = (state.assets || []).filter(
     (asset) => asset.kind === kind
   ).length;
@@ -2766,10 +2963,39 @@ async function createDocument(kind) {
     if (!state.assetsProject || state.assetsProject.projectId !== project.projectId) {
       return;
     }
+    if (
+      panelEpoch(elements.assetsPanel) !== panelAtStart ||
+      navigationEpoch !== navigationAtStart
+    ) {
+      announce(`已创建${label}文档；当前视图已切换，未自动打开。`);
+      return;
+    }
     elements.assetsError.hidden = true;
     await loadAssets();
-    await openDocument(payload.result);
-    announce(`已创建${kind === "page" ? "页面" : "组件"}文档。`);
+    if (
+      !state.assetsProject ||
+      state.assetsProject.projectId !== project.projectId ||
+      panelEpoch(elements.assetsPanel) !== panelAtStart ||
+      navigationEpoch !== navigationAtStart
+    ) {
+      announce(`已创建${label}文档；当前视图已切换，未自动打开。`);
+      return;
+    }
+    const documentNow = {
+      projectId: state.documentProject ? state.documentProject.projectId : null,
+      assetId: state.documentAsset ? state.documentAsset.assetId : null,
+      epoch: panelEpoch(elements.documentPanel),
+    };
+    if (
+      documentNow.projectId !== documentAtStart.projectId ||
+      documentNow.assetId !== documentAtStart.assetId ||
+      documentNow.epoch !== documentAtStart.epoch
+    ) {
+      announce(`已创建${label}文档；当前文档未被替换。`);
+      return;
+    }
+    await openDocument(payload.result, project);
+    announce(`已创建${label}文档。`);
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!state.assetsProject || state.assetsProject.projectId !== project.projectId) {
@@ -3495,6 +3721,7 @@ function applyLocalCommand(command) {
 
 function queueCanvasCommand(command, options) {
   applyLocalCommand(command);
+  state.canvasEditSerial += 1;
   state.canvasQueue.push(command);
   if (options && options.selectCreated) {
     const created = command.newIds || (command.groupId ? [command.groupId] : null);
@@ -3546,26 +3773,77 @@ function canvasTargetIsCurrent(project, canvas) {
   );
 }
 
+function sameNodeSelection(left, right) {
+  if (left.length !== right.length) return false;
+  // 请求体保留选中顺序，旧应答也必须按同一顺序描述当时的上下文。
+  return left.every((id, index) => id === right[index]);
+}
+
+// 同一画布里的选中对象与画板也属于操作上下文：它们变了，旧应答就不再
+// 描述维护者现在要操作的东西。
+function canvasContextIsCurrent(token, project, canvas, boardId, nodeIds) {
+  return Boolean(
+    canvasTargetIsCurrent(project, canvas) &&
+      panelReadIsCurrent(token) &&
+      state.canvasBoardId === boardId &&
+      sameNodeSelection(nodeIds, state.canvasSelection)
+  );
+}
+
+// 确认绑定的是某一个选择及其 digest：期间建立了新选择，旧确认的成功或
+// 失败都不能改写它。
+function canvasConfirmIsCurrent(token, project, canvas, selectionId, digest) {
+  return Boolean(
+    canvasTargetIsCurrent(project, canvas) &&
+      panelReadIsCurrent(token) &&
+      state.context &&
+      state.context.selectionId === selectionId &&
+      state.context.digest === digest
+  );
+}
+
+function canvasPreviewIsCurrent(token, project, canvas) {
+  return Boolean(
+    canvasTargetIsCurrent(project, canvas) && panelReadIsCurrent(token)
+  );
+}
+
+// 返回值表示本次批次是否已被服务端确认：调用方靠它区分“已保存”和
+// “已放弃/失败”，而不是靠命令对象身份或队列长度猜测。
 async function flushCanvasQueue() {
   clearCanvasTimers();
-  if (!state.canvas || !state.canvasProject) return;
-  if (state.canvasQueue.length === 0) return;
+  if (!state.canvas || !state.canvasProject) return false;
+  // 已发出的保存还没返回时，队列为空只说明“都发出去了”，不等于“都保存
+  // 了”：先等这次确认，再决定还有没有要提交的编辑。
+  if (state.canvasInFlight) {
+    await state.canvasInFlight;
+    if (!state.canvas || !state.canvasProject) return false;
+  }
+  if (state.canvasQueue.length === 0) return false;
   // 失效的会话没有授权写入，不可写的项目没有可行写入。两者都不能靠“照发
   // 草稿”去试探。
-  if (!sessionUsable()) return;
+  if (!sessionUsable()) return false;
   if (!canvasProjectWritable()) {
     setCanvasSaveState("failed", "项目当前不可写，编辑保留在内存中。");
-    return;
+    return false;
   }
   // 一次只发一个请求：队列为空只表示“已发出”，不表示“已保存”。
   if (state.canvasInFlight) {
     await state.canvasInFlight;
-    if (!state.canvas || !state.canvasProject) return;
-    if (state.canvasQueue.length === 0) return;
+    if (!state.canvas || !state.canvasProject) return false;
+    if (state.canvasQueue.length === 0) return false;
   }
   const project = state.canvasProject;
   const canvas = state.canvas;
-  const commands = state.canvasQueue.splice(0, state.canvasQueue.length);
+  // 已确认丢弃的命令还留在队列里（本地镜像与失败恢复要用），但它们不能
+  // 借由这次保存发出去。只把其余命令组成本次批次。
+  const commands = [];
+  state.canvasQueue = state.canvasQueue.filter((command) => {
+    if (state.canvasDiscardHold.has(command)) return true;
+    commands.push(command);
+    return false;
+  });
+  if (commands.length === 0) return false;
   // Local mirror fields never leave the page: the server rejects unknown
   // command fields, which is what keeps the two sides honest.
   const wire = commands.map((command) => ({ ...command }));
@@ -3588,19 +3866,20 @@ async function flushCanvasQueue() {
           },
         }
       );
-      if (draftEpoch !== state.canvasDraftEpoch) return;
-      if (!canvasTargetIsCurrent(project, canvas)) return;
+      if (draftEpoch !== state.canvasDraftEpoch) return false;
+      if (!canvasTargetIsCurrent(project, canvas)) return false;
       adoptCanvasPayload(payload);
       setCanvasSaveState("saved");
+      return true;
     } catch (error) {
       const discarded = draftEpoch !== state.canvasDraftEpoch;
       if (handleSessionFailure(error)) {
         // 把已发命令并入保留草稿；失效会话不提供重试入口，也不能宣称已保存。
         if (!discarded) state.canvasQueue = [...commands, ...state.canvasQueue];
-        return;
+        return false;
       }
-      if (discarded) return;
-      if (!canvasTargetIsCurrent(project, canvas)) return;
+      if (discarded) return false;
+      if (!canvasTargetIsCurrent(project, canvas)) return false;
       // 请求在途时排入的编辑比被拒的命令更新；被拒命令必须排在前面重发，
       // 不能被丢掉。
       state.canvasQueue = [...commands, ...state.canvasQueue];
@@ -3609,16 +3888,32 @@ async function flushCanvasQueue() {
         elements.canvasError.hidden = false;
         elements.canvasError.textContent =
           "保存冲突：另一窗口或智能体已写入该画布。本页草稿未被覆盖，可另存分支。";
-        return;
+        return false;
       }
       setCanvasSaveState("failed");
       showCanvasError(error, "保存画布编辑");
+      return false;
     } finally {
       if (state.canvasInFlight === request) state.canvasInFlight = null;
     }
   })();
   state.canvasInFlight = request;
-  await request;
+  return await request;
+}
+
+async function settleCanvasWrites() {
+  for (;;) {
+    if (state.canvasInFlight) {
+      await state.canvasInFlight;
+      if (!state.canvas || !state.canvasProject) return;
+      continue;
+    }
+    if (state.canvasQueue.length === 0) return;
+    // 服务端确认的批次继续结算期间新增的编辑；失败或放弃时停止，交给
+    // 上层显示原因。判断只看确认结果，不依赖命令对象身份。
+    if (!(await flushCanvasQueue())) return;
+    if (!state.canvas || !state.canvasProject) return;
+  }
 }
 
 function adoptCanvasPayload(envelope) {
@@ -3658,9 +3953,50 @@ window.addEventListener("beforeunload", (event) => {
 
 // -- rendering -----------------------------------------------------------
 
+// 没有画布文档时，舞台和它周边的读数也必须真的空下来：早退只会停在同一
+// 张旧舞台上，新项目读到的空列表就变成了“标题换了、内容没换”。
+function clearCanvasView() {
+  elements.canvasSelect.textContent = "";
+  elements.canvasBoardSelect.textContent = "";
+  elements.canvasStage.textContent = "";
+  elements.canvasStage.style.width = "";
+  elements.canvasStage.style.height = "";
+  elements.canvasStage.style.background = "";
+  elements.canvasStage.style.transform = "";
+  elements.canvasSelection.textContent = "未选择任何节点";
+  elements.canvasNodeProps.hidden = true;
+  elements.canvasBoardProps.hidden = true;
+  elements.canvasInstanceProps.hidden = true;
+  elements.flowList.textContent = "";
+  elements.flowFrom.textContent = "";
+  elements.flowTo.textContent = "";
+  elements.schemeWidth.value = "";
+  elements.schemeHeight.value = "";
+  elements.schemeDevice.value = "";
+  elements.schemeRules.value = "";
+  elements.schemeRegions.value = "";
+  elements.schemeAcceptance.value = "";
+  elements.schemeNote.textContent = "";
+  elements.canvasUndo.disabled = true;
+  elements.canvasRedo.disabled = true;
+  elements.snapshotList.textContent = "";
+  elements.compareLeft.textContent = "";
+  elements.compareRight.textContent = "";
+  elements.canvasSnapshotFrame.hidden = true;
+  elements.canvasSnapshotFrame.removeAttribute("src");
+  elements.canvasSnapshotNote.textContent = "";
+  elements.compareGrid.hidden = true;
+  elements.compareNote.textContent = "";
+  elements.compareLeftFrame.removeAttribute("src");
+  elements.compareRightFrame.removeAttribute("src");
+}
+
 function renderCanvas() {
   const doc = state.canvasDocument;
-  if (!doc) return;
+  if (!doc) {
+    clearCanvasView();
+    return;
+  }
   const boards = doc.boards || [];
   elements.canvasBoardSelect.textContent = "";
   for (const board of boards) {
@@ -4286,6 +4622,21 @@ async function loadCanvas(canvasId) {
       ROUTES.canvas(project.projectId, canvasId)
     );
     if (!panelReadIsCurrent(token)) return;
+    // 目标载入期间旧画布仍可编辑；那些命令属于旧画布，不能被目标的采用
+    // 顺手清掉。先结算旧画布：可写时自动保存，仍失败就留在原画布，由
+    // 维护者决定重试或丢弃。结算会跨 await，采用前必须重查读取代次。
+    if (state.canvas && state.canvas.canvasId !== canvasId) {
+      const settled = await settleCanvasDraft();
+      if (state.sessionFailed) return;
+      if (!panelReadIsCurrent(token)) return;
+      if (!settled.ok) {
+        announce("切换画布时仍有未保存编辑，已保留在原画布。");
+        if (state.canvas) {
+          elements.canvasSelect.value = state.canvas.canvasId;
+        }
+        return;
+      }
+    }
     state.canvas = payload.canvas;
     state.canvasCounter = payload.canvas.counter;
     state.canvasDocument = payload.document;
@@ -4361,6 +4712,12 @@ async function createCanvas(event) {
   if (!(await canvasEntryAllowed("新建画布"))) return;
   const project = state.canvasProject;
   if (!project) return;
+  // 创建应答只接管发起时的画布视图。期间换了画布或画板、改了选择或产生
+  // 了草稿时，它只能更新列表，不能替换维护者现在的视图。
+  const viewAtStart = state.canvas ? state.canvas.canvasId : null;
+  const boardAtStart = state.canvasBoardId;
+  const draftEpochAtStart = state.canvasDraftEpoch;
+  const selectionAtStart = [...state.canvasSelection];
   const name = elements.canvasName.value.trim() || "新画布";
   const template = {
     name,
@@ -4398,11 +4755,29 @@ async function createCanvas(event) {
     if (!state.canvasProject || state.canvasProject.projectId !== project.projectId) {
       return;
     }
-    // 创建结果接管当前画布时，作废此前已启动的详情读取。
-    beginPanelRead("canvas-detail", elements.canvasPanel, readScope(project));
     elements.canvasName.value = "";
     // 同一画布可能已由打开流程载入，迟到的创建应答不能覆盖之后的交互。
-    if (!state.canvas || state.canvas.canvasId !== payload.result.canvas.canvasId) {
+    const alreadyShown =
+      Boolean(state.canvas) &&
+      state.canvas.canvasId === payload.result.canvas.canvasId;
+    const viewUnchanged =
+      (viewAtStart === null
+        ? !state.canvas
+        : Boolean(state.canvas) && state.canvas.canvasId === viewAtStart) &&
+      state.canvasBoardId === boardAtStart &&
+      state.canvasDraftEpoch === draftEpochAtStart &&
+      sameNodeSelection(selectionAtStart, state.canvasSelection) &&
+      state.canvasQueue.length === 0 &&
+      !canvasHasUnsavedEdits();
+    if (!alreadyShown && !viewUnchanged) {
+      // 期间用户已经换到别处，可能还留着未确认的草稿：只更新列表。
+      await loadCanvases({ reloadSelected: false });
+      announce("已新建画布。");
+      return;
+    }
+    // 创建结果接管当前画布时，作废此前已启动的详情读取。
+    beginPanelRead("canvas-detail", elements.canvasPanel, readScope(project));
+    if (!alreadyShown) {
       state.canvas = payload.result.canvas;
       state.canvasCounter = payload.result.canvas.counter;
       state.canvasDocument = payload.result.document;
@@ -4631,6 +5006,19 @@ async function upgradeInstance() {
 
 async function forkCanvas() {
   if (!state.canvas || !state.canvasProject) return;
+  // 已知不可写的项目无法另存；不能先让维护者输入名称再撞服务端拒绝。
+  // 列表快照可能落后于服务端授权：拒绝前先重读一次，避免误拒已恢复的
+  // 写权限。
+  if (!canvasProjectWritable()) await loadProjects();
+  if (!state.canvas || !state.canvasProject) return;
+  if (!canvasProjectWritable()) {
+    elements.canvasError.hidden = false;
+    elements.canvasError.textContent =
+      "项目当前不可写，无法把草稿另存为服务端画布；草稿仍在内存中，" +
+      "可明确丢弃编辑后重新读取当前项目。";
+    announce(elements.canvasError.textContent);
+    return;
+  }
   const project = state.canvasProject;
   const canvas = state.canvas;
   const name = await askText(
@@ -4638,6 +5026,8 @@ async function forkCanvas() {
     `${canvas.name} 分支`
   );
   if (name === null) return;
+  // 请求携带的是“发出时”的文档快照；之后的本地编辑不在里面。
+  const editSerialAtSend = state.canvasEditSerial;
   try {
     const payload = await api(
       ROUTES.canvasAction(project.projectId, canvas.canvasId, "fork"),
@@ -4654,6 +5044,15 @@ async function forkCanvas() {
       }
     );
     if (!canvasTargetIsCurrent(project, canvas)) return;
+    if (state.canvasEditSerial !== editSerialAtSend) {
+      // 旧分支已在原项目真实完成；它只是发出时快照的落点。期间的新编辑
+      // 仍属于当前画布：只更新列表并说明，不用旧快照接管视图、清队列或
+      // 解除离页保护，也不自动重发 fork。
+      await loadCanvases({ reloadSelected: false });
+      if (state.canvasProject !== project) return;
+      announce("已将草稿另存为新画布；期间新增的编辑仍保留在当前画布。");
+      return;
+    }
     state.canvas = payload.result.canvas;
     state.canvasCounter = payload.result.canvas.counter;
     state.canvasDocument = payload.result.document;
@@ -4663,6 +5062,8 @@ async function forkCanvas() {
     elements.canvasError.hidden = true;
     setCanvasSaveState("saved");
     await loadCanvases();
+    // 另存让草稿有了落点；此前被阻塞的服务端当前项目要重新读取才能收敛。
+    if (state.navigationBlocked) await loadProjects();
     announce("已把本页草稿另存为新画布。");
   } catch (error) {
     if (handleSessionFailure(error)) return;
@@ -4676,12 +5077,19 @@ async function showCanvasSnapshot() {
   const project = state.canvasProject;
   const canvas = state.canvas;
   const boardId = state.canvasBoardId;
+  // 预览按项目、画布、画板、面板代次与最新请求判定时效；它是独立读取族，
+  // 不与其他画布读取互相作废。
+  const token = beginPanelRead(
+    "canvas-preview",
+    elements.canvasPanel,
+    readScope(project, `${canvas.canvasId}::${boardId || ""}`)
+  );
   try {
     const payload = await api(
       `${ROUTES.canvas(project.projectId, canvas.canvasId)}/snapshot` +
         `?boardId=${encodeURIComponent(boardId || "")}`
     );
-    if (!canvasTargetIsCurrent(project, canvas)) return;
+    if (!canvasPreviewIsCurrent(token, project, canvas)) return;
     elements.canvasSnapshotFrame.setAttribute("sandbox", "");
     elements.canvasSnapshotFrame.setAttribute("src", payload.previewUrl);
     elements.canvasSnapshotFrame.hidden = false;
@@ -4692,7 +5100,7 @@ async function showCanvasSnapshot() {
     announce("已生成静态布局快照。");
   } catch (error) {
     if (handleSessionFailure(error)) return;
-    if (!canvasTargetIsCurrent(project, canvas)) return;
+    if (!canvasPreviewIsCurrent(token, project, canvas)) return;
     showCanvasError(error, "生成快照");
   }
 }
@@ -4837,6 +5245,9 @@ elements.canvasClose.addEventListener("click", async () => {
     if (!leave) return;
   }
   await flushCanvasQueue();
+  // 等待期间会话可能已经进入终态：失效会话的清理不是用户确认丢弃，
+  // 关闭链不能替它释放草稿，也不能把隐藏的认证表面重新显示出来。
+  if (state.sessionFailed) return;
   invalidatePanel(elements.canvasPanel);
   elements.canvasPanel.hidden = true;
   restorePanelTrigger();
@@ -4844,7 +5255,10 @@ elements.canvasClose.addEventListener("click", async () => {
   elements.canvasSnapshotFrame.removeAttribute("src");
   // 这次确认后的关闭就是明确丢弃；草稿不能留成没有归属的隐藏队列。
   releaseCanvasDraft();
+  clearContextDisplay();
   state.canvasProject = null;
+  // 明确丢弃后重新取得服务端当前项目事实，旧的未收敛说明不能继续挂着。
+  if (state.navigationBlocked) await loadProjects();
   announce("已关闭画布。");
 });
 elements.assetIntoCanvas.addEventListener("click", () =>
@@ -5202,6 +5616,13 @@ async function runComparison() {
 
 // -- context selection ---------------------------------------------------
 
+function clearContextDisplay() {
+  elements.contextState.textContent = "还没有上下文选择。";
+  elements.contextContent.textContent = "";
+  elements.contextExclusions.textContent = "";
+  elements.contextStale.hidden = true;
+}
+
 function renderContext(selection) {
   state.context = selection;
   // 选择属于建立它的画布。在这里打上项目标记，另一个项目的任务面板才
@@ -5210,10 +5631,7 @@ function renderContext(selection) {
     ? state.canvasProject.projectId
     : null;
   if (!selection) {
-    elements.contextState.textContent = "还没有上下文选择。";
-    elements.contextContent.textContent = "";
-    elements.contextExclusions.textContent = "";
-    elements.contextStale.hidden = true;
+    clearContextDisplay();
     return;
   }
   elements.contextState.textContent =
@@ -5255,10 +5673,19 @@ async function buildContext() {
   const canvas = state.canvas;
   const board = activeBoard();
   if (!board) return;
+  const boardId = board.id;
+  const nodeIds = [...state.canvasSelection];
   const files = elements.contextFiles.value
     .split(",")
     .map((item) => item.trim())
     .filter(Boolean);
+  // 结果属于发出时的画布、画板、选中对象与面板代次；任何一项变了，这份
+  // 旧应答都不再描述维护者现在要操作的东西。
+  const token = beginPanelRead(
+    "canvas-context",
+    elements.canvasPanel,
+    readScope(project, canvas.canvasId)
+  );
   try {
     const payload = await api(
       ROUTES.canvasAction(project.projectId, canvas.canvasId, "contexts"),
@@ -5270,19 +5697,23 @@ async function buildContext() {
             canvasId: canvas.canvasId,
           }),
           selectionId: state.context ? state.context.selectionId : undefined,
-          boardId: board.id,
-          nodeIds: [...state.canvasSelection],
+          boardId,
+          nodeIds,
           filePaths: files,
         },
       }
     );
-    if (!canvasTargetIsCurrent(project, canvas)) return;
+    if (!canvasContextIsCurrent(token, project, canvas, boardId, nodeIds)) {
+      return;
+    }
     elements.contextError.hidden = true;
     renderContext(payload.result);
     announce("已更新上下文选择。");
   } catch (error) {
     if (handleSessionFailure(error)) return;
-    if (!canvasTargetIsCurrent(project, canvas)) return;
+    if (!canvasContextIsCurrent(token, project, canvas, boardId, nodeIds)) {
+      return;
+    }
     showOrchError(elements.contextError, error, "建立上下文");
   }
 }
@@ -5294,6 +5725,13 @@ async function confirmContext() {
   }
   const project = state.canvasProject;
   const canvas = state.canvas;
+  const selectionId = state.context.selectionId;
+  const digest = state.context.digest;
+  const token = beginPanelRead(
+    "canvas-context",
+    elements.canvasPanel,
+    readScope(project, canvas.canvasId)
+  );
   try {
     const payload = await api(
       ROUTES.canvasAction(project.projectId, canvas.canvasId, "confirm"),
@@ -5304,18 +5742,22 @@ async function confirmContext() {
             action: "confirm",
             canvasId: canvas.canvasId,
           }),
-          selectionId: state.context.selectionId,
-          digest: state.context.digest,
+          selectionId,
+          digest,
         },
       }
     );
-    if (!canvasTargetIsCurrent(project, canvas)) return;
+    if (!canvasConfirmIsCurrent(token, project, canvas, selectionId, digest)) {
+      return;
+    }
     elements.contextError.hidden = true;
     renderContext(payload.result);
     announce("已确认发送范围。");
   } catch (error) {
     if (handleSessionFailure(error)) return;
-    if (!canvasTargetIsCurrent(project, canvas)) return;
+    if (!canvasConfirmIsCurrent(token, project, canvas, selectionId, digest)) {
+      return;
+    }
     showOrchError(elements.contextError, error, "确认发送范围");
   }
 }
@@ -5690,6 +6132,7 @@ elements.workClose.addEventListener("click", () => {
   restorePanelTrigger();
   state.workProject = null;
   state.workSelectedId = null;
+  renderWorkDetail(null);
   announce("已关闭智能体任务面板。");
 });
 
@@ -5705,6 +6148,13 @@ async function openOwner(project) {
   elements.ownerHeading.textContent = `原负责方 验证 · ${project.name}`;
   elements.ownerScope.textContent =
     `项目：${project.name} · 目录：${project.canonicalPath}`;
+  // 面板在读取返回前已经可见；旧项目的运行、判据和确认记录必须先离场。
+  elements.ownerRun.textContent = "";
+  elements.ownerRunNote.textContent = "";
+  elements.ownerCriteria.textContent = "";
+  elements.ownerEvidence.textContent = "";
+  elements.ownerFindings.textContent = "";
+  elements.ownerConfirmations.textContent = "";
   elements.ownerError.hidden = true;
   elements.ownerPanel.hidden = false;
   focusIntoPanel(elements.ownerHeading);
@@ -5978,6 +6428,9 @@ async function openLifecycle(project) {
     `项目：${project.name} · 目录：${project.canonicalPath}`;
   elements.lifeError.hidden = true;
   elements.lifeDetail.hidden = true;
+  // 面板在读取返回前已经可见；旧项目的资产行与计数不能留在这段窗口里。
+  elements.lifeList.textContent = "";
+  elements.lifeProjectNote.textContent = "";
   elements.lifeOverviewNote.textContent = "";
   elements.lifeOverviewList.textContent = "";
   elements.lifePanel.hidden = false;
@@ -6117,10 +6570,12 @@ function selectLifeAsset(asset) {
   elements.lifeDeleteConfirm.hidden = true;
 }
 
+// 返回值表示这次操作在完成时仍属于页面当前的生命周期上下文；调用方只有
+// 在它为真时才能清理详情或选择。
 async function lifeVerb(verb, body) {
   const project = state.lifeProject;
   const asset = state.lifeSelected;
-  if (!project || !asset) return;
+  if (!project || !asset) return false;
   try {
     await api(
       ROUTES.assetAction(project.projectId, asset.assetId, verb),
@@ -6141,7 +6596,7 @@ async function lifeVerb(verb, body) {
       !state.lifeSelected ||
       state.lifeSelected.assetId !== asset.assetId
     ) {
-      return;
+      return false;
     }
     elements.lifeError.hidden = true;
     // A transition advanced this asset's counter, so the cached selection is
@@ -6153,7 +6608,7 @@ async function lifeVerb(verb, body) {
       !state.lifeSelected ||
       state.lifeSelected.assetId !== asset.assetId
     ) {
-      return;
+      return false;
     }
     const refreshed = (state.lifeData.assets || {});
     for (const bucket of Object.values(refreshed)) {
@@ -6164,10 +6619,12 @@ async function lifeVerb(verb, body) {
       }
     }
     announce(`已执行 ${verb}。`);
+    return true;
   } catch (error) {
-    if (handleSessionFailure(error)) return;
-    if (state.lifeProject !== project) return;
+    if (handleSessionFailure(error)) return false;
+    if (state.lifeProject !== project) return false;
     showLifeError(error, verb);
+    return false;
   }
 }
 
@@ -6248,7 +6705,10 @@ async function hardDeleteLifeAsset() {
 
 async function confirmHardDeleteLifeAsset() {
   elements.lifeDeleteConfirm.hidden = true;
-  await lifeVerb("hard-delete", { confirm: true });
+  // 删除真正完成且仍属于当前项目/选择时才清详情；期间用户已经切走，
+  // 旧完成链不能动另一个项目的选择。
+  const applied = await lifeVerb("hard-delete", { confirm: true });
+  if (!applied) return;
   elements.lifeDetail.hidden = true;
   state.lifeSelected = null;
 }

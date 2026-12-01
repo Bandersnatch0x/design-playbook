@@ -790,18 +790,23 @@ class DesignSystemJourneyTest(unittest.TestCase):
         self._edit(self.TOKENS)
         self._save()
         seen = []
+        held = []
 
-        def slow(route):
+        def hold(route):
             seen.append(route.request.url)
-            self.page.wait_for_timeout(600)
-            route.continue_()
+            held.append(route)
 
-        self.page.route("**/tokens-publish", slow)
+        self.page.route("**/tokens-publish", hold)
         button = self.page.locator("#tokens-publish")
         button.dblclick(force=True)
+        deadline = time.monotonic() + 5
+        while not held and time.monotonic() < deadline:
+            self.page.wait_for_timeout(10)
+        self.assertTrue(held, "the publish request was not intercepted")
         expect(button).to_be_disabled()
         expect(button).to_have_attribute("aria-busy", "true")
         expect(button).to_contain_text("发布中")
+        held[0].continue_()
         expect(self.page.locator("#tokens-status")).to_contain_text("已发布第 1 次修订")
         self.assertEqual(len(seen), 1)
         expect(button).to_be_enabled()
@@ -5268,6 +5273,2109 @@ class WorkspaceNavigationOwnershipTest(unittest.TestCase):
             token=self.h.token,
         )
         self.assertIn("Alpha 标记", json.dumps(stored.json, ensure_ascii=False))
+
+    # -- S01/S02：并发显式打开与服务端收敛结果 -----------------------------
+
+    def _hold_open_replies(self) -> list:
+        """扣住每一次显式打开的回包；服务端请求已真实执行。"""
+        held: list = []
+
+        def hold_open(route) -> None:
+            response = route.fetch()
+            held.append((route, response))
+
+        self.page.route("**/api/v1/projects/*/actions/open", hold_open)
+        return held
+
+    def test_a_late_open_reply_cannot_undo_a_newer_open(self) -> None:
+        alpha = self._register("Alpha")
+        beta = self._register("Beta")
+        self._open_page()
+        expect(self.page.locator("#project-rows tr")).to_have_count(2)
+        held = self._hold_open_replies()
+
+        # 先发 Alpha、后发 Beta；服务端依次处理，Beta 的应答先被应用。
+        self._row("Alpha").locator(".open-button").click()
+        self._wait_for(lambda: len(held) == 1, "the held Alpha open")
+        self._row("Beta").locator(".open-button").click()
+        self._wait_for(lambda: len(held) == 2, "the held Beta open")
+        held[1][0].fulfill(response=held[1][1])
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+
+        # Alpha 的回包携带它处理时刻的旧总览。它迟到后，本页不能退回 Alpha；
+        # 服务端仍是权威，页面重新读取它现在的当前项目。
+        overview_reads: list = []
+        self.page.on(
+            "response",
+            lambda response: overview_reads.append(response)
+            if response.request.method == "GET"
+            and response.url == self.origin + "/api/v1/projects"
+            else None,
+        )
+        seen = self._watch_responses(f"/projects/{alpha}/actions/open")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "the stale Alpha open reply")
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        self._wait_for(
+            lambda: overview_reads, "the server overview re-read after the stale open"
+        )
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        expect(self.page.locator("#live")).to_have_text("当前项目已切换到 Beta。")
+        expect(self.page.locator("#workspace-welcome")).to_be_hidden()
+        self.assertEqual(self._server_current(), beta)
+
+    def test_a_late_open_reply_cannot_undo_a_newer_project_refresh(self) -> None:
+        self._register("Alpha")
+        beta = self._register("Beta")
+        gamma = self._register("Gamma")
+        self._open_page()
+        expect(self.page.locator("#project-rows tr")).to_have_count(3)
+        self._open_project("Alpha")
+        held = self._hold_open_replies()
+        open_requests: list = []
+        self.page.on(
+            "request",
+            lambda request: open_requests.append(request)
+            if request.method == "POST" and request.url.endswith("/actions/open")
+            else None,
+        )
+
+        row_action(self._row("Beta"), "canvas").click()
+        self._wait_for(lambda: held, "the held Beta open")
+        self.assertEqual(held[0][1].json()["result"]["currentProjectId"], beta)
+        self.assertEqual(self._server_current(), beta)
+        opened = self.h.action(gamma, "open", expected_counter=0)
+        self.assertEqual(opened.status, 200)
+        self._refresh_and_wait()
+        expect(self.page.locator("#workspace-title")).to_have_text("Gamma")
+        self.assertEqual(self._server_current(), gamma)
+
+        overview_reads: list = []
+        self.page.on(
+            "response",
+            lambda response: overview_reads.append(response)
+            if response.request.method == "GET"
+            and response.url == self.origin + "/api/v1/projects"
+            else None,
+        )
+        seen = self._watch_responses(f"/projects/{beta}/actions/open")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "the late Beta open after the Gamma refresh")
+        expect(self.page.locator("#workspace-title")).to_have_text("Gamma")
+        self._settle_response(overview_reads, "the overview re-read after the late open")
+        expect(self.page.locator("#workspace-title")).to_have_text("Gamma")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        self.assertEqual(self._server_current(), gamma)
+        self.assertEqual(len(open_requests), 1)
+
+    def test_refreshing_to_the_open_target_keeps_its_panel_entry(self) -> None:
+        self._register("Alpha")
+        beta = self._register("Beta")
+        self._open_page()
+        expect(self.page.locator("#project-rows tr")).to_have_count(2)
+        self._open_project("Alpha")
+        held = self._hold_open_replies()
+
+        row_action(self._row("Beta"), "canvas").click()
+        self._wait_for(lambda: held, "the held Beta open")
+        self.assertEqual(self._server_current(), beta)
+        self._refresh_and_wait()
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+
+        seen = self._watch_responses(f"/projects/{beta}/actions/open")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "the Beta open after its own project refresh")
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(self.page.locator("#canvas-panel")).to_be_visible()
+        expect(self.page.locator("#canvas-heading")).to_have_text("画布 · Beta")
+        expect(self.page.locator("#live")).to_have_text("已打开画布。")
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        self.assertEqual(self._server_current(), beta)
+
+    def test_a_late_failed_open_cannot_paint_the_newer_switch(self) -> None:
+        alpha = self._register("Alpha")
+        beta = self._register("Beta")
+        self._open_page()
+        held = self._hold_open_replies()
+        self._row("Alpha").locator(".open-button").click()
+        self._wait_for(lambda: len(held) == 1, "the held Alpha open")
+        self._row("Beta").locator(".open-button").click()
+        self._wait_for(lambda: len(held) == 2, "the held Beta open")
+        held[1][0].fulfill(response=held[1][1])
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+
+        # 旧打开的失败也属于旧导航：它不能把错误画到已经切到 Beta 的页面。
+        seen = self._watch_responses(f"/projects/{alpha}/actions/open")
+        held[0][0].fulfill(
+            status=500,
+            json={"error": {"message": "boom", "code": "internal"}},
+        )
+        self._settle_response(seen, "the stale Alpha open failure")
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        expect(self.page.locator("#live")).to_have_text("当前项目已切换到 Beta。")
+        self.assertEqual(self._server_current(), beta)
+
+    def test_an_open_that_converges_to_no_project_opens_no_panel(self) -> None:
+        self._register("Alpha")
+        beta = self._register("Beta")
+        self._open_page()
+        held: list = []
+
+        def hold_open(route) -> None:
+            response = route.fetch()
+            held.append((route, response))
+
+        self.page.route(f"**/api/v1/projects/{beta}/actions/open", hold_open)
+        row_action(self._row("Beta"), "canvas").click()
+        self._wait_for(lambda: held, "the in-flight open")
+
+        # 目标项目在回包应用前被移除；服务端自己的总览现在没有当前项目。
+        # 这里把回包主体换成移除后的真实总览，正是并发移除时服务端会
+        # 读到的事实（打开处理与总览读取都不是长期事务）。
+        target = self.h.project_target(beta)
+        removed = self.h.action(beta, "remove", expected_counter=target["counter"])
+        assert removed.status == 200, removed.text
+        overview = self.h.projects()
+        self.assertIsNone(overview["currentProjectId"])
+        body = {
+            "result": {
+                "projects": overview["projects"],
+                "currentProjectId": overview["currentProjectId"],
+                "removedProjects": overview["removedProjects"],
+            },
+            "counter": 0,
+            "replayed": False,
+        }
+        seen = self._watch_responses(f"/projects/{beta}/actions/open")
+        held[0][0].fulfill(status=200, json=body)
+        self._settle_response(seen, "the open reply with no current project")
+
+        # 本页收敛到“没有当前项目”，不再为请求时的项目开一个幽灵面板。
+        expect(self.page.locator("#workspace-header")).to_be_hidden()
+        expect(self.page.locator("#workspace-overview")).to_be_hidden()
+        expect(self.page.locator("#workspace-welcome")).to_be_visible()
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        self._settle()
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        self.assertIsNone(self._server_current())
+
+    # -- S03/S04/S05：刷新期间的保存确认与阻塞出口 -------------------------
+
+    def test_a_refresh_waits_for_the_in_flight_save_and_edits_after_it(self) -> None:
+        self._register("Alpha")
+        beta = self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        canvas_id = self._create_canvas("Alpha board")
+        self._make_a_dirty_draft()
+
+        # 让一次真实保存留在途：服务端已收到命令，队列因此暂时为空。
+        # 只有第一份命令被扣住；其后排入的编辑照常提交。
+        self.page.unroute(self.COMMANDS)
+        held: list = []
+
+        def hold_first_command(route) -> None:
+            if held:
+                route.continue_()
+                return
+            response = route.fetch()
+            held.append((route, response))
+
+        self.page.route(self.COMMANDS, hold_first_command)
+        self.page.click("#canvas-retry")
+        self._wait_for(lambda: held, "the in-flight save")
+
+        # 保存未确认时服务端移到 Beta，本页刷新。旧实现会在队列为空的
+        # 一刻进入假阻塞，并在保存成功后仍停在原项目。
+        opened = self.h.action(beta, "open", expected_counter=0)
+        assert opened.status == 200, opened.text
+        list_replies: list = []
+        self.page.on(
+            "response",
+            lambda response: list_replies.append(response)
+            if response.request.method == "GET"
+            and response.url == self.origin + "/api/v1/projects"
+            else None,
+        )
+        self.page.click("#refresh-button")
+        self._wait_for(lambda: list_replies, "the project list reply")
+        list_replies[0].finished()
+        self._settle()
+
+        # 刷新等待期间排入的新编辑也必须一起确认，不能被漏掉。
+        self.page.click("#canvas-board-add")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存中")
+
+        # 第一次保存确认后，本页继续提交期间的编辑，然后才收敛到 Beta。
+        held[0][0].fulfill(response=held[0][1])
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        expect(self.page.locator("#canvas-retry")).to_be_hidden()
+        self.assertFalse(self._leave_page_is_blocked())
+        self.assertEqual(self._server_current(), beta)
+        stored = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{self.projects['Alpha']}/canvases/{canvas_id}",
+            token=self.h.token,
+        )
+        assert stored.status == 200, stored.text
+        self.assertEqual(len(stored.json["document"]["boards"]), 3)
+
+    def test_refresh_settles_a_same_length_queue_of_new_edits(self) -> None:
+        alpha = self._register("Alpha")
+        beta = self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        canvas_id = self._create_canvas("Alpha board")
+        self._make_a_dirty_draft()
+        opened = self.h.action(beta, "open", expected_counter=0)
+        assert opened.status == 200, opened.text
+        self.page.unroute(self.COMMANDS)
+        held: list = []
+
+        def hold_first_save(route) -> None:
+            if held:
+                route.continue_()
+                return
+            response = route.fetch()
+            held.append((route, response))
+
+        self.page.route(self.COMMANDS, hold_first_save)
+        self.page.click("#refresh-button")
+        self._wait_for(lambda: held, "the save started by refresh")
+        self.page.fill("#board-width", "1201")
+        self.page.click("#board-resize")
+        expect(self.page.locator("#board-width")).to_have_value("1201")
+        held[0][0].fulfill(response=held[0][1])
+
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        self.assertFalse(self._leave_page_is_blocked())
+        self.assertEqual(self._server_current(), beta)
+        stored = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{alpha}/canvases/{canvas_id}",
+            token=self.h.token,
+        )
+        assert stored.status == 200, stored.text
+        self.assertEqual(stored.json["document"]["boards"][-1]["width"], 1201)
+
+    def test_closing_a_blocked_draft_discards_and_reconverges(self) -> None:
+        self._register("Alpha")
+        beta = self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        self._create_canvas("Alpha board")
+        self._make_a_dirty_draft()
+
+        opened = self.h.action(beta, "open", expected_counter=0)
+        assert opened.status == 200, opened.text
+        self._refresh_and_wait()
+        expect(self.page.locator("#list-error")).to_contain_text("未收敛")
+
+        # 关闭会先尝试保存；保存仍失败，确认后就是明确丢弃。丢弃后必须
+        # 重新读取服务端事实，而不是把旧的“未收敛”说明留在屏幕上。
+        self.page.click("#canvas-close")
+        expect(self.page.locator("#dpb-dialog")).to_contain_text("丢弃")
+        self.page.locator("#dpb-dialog .dialog-ok").click()
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        self.assertFalse(self._leave_page_is_blocked())
+        self.assertEqual(self._server_current(), beta)
+
+    def test_forking_a_blocked_conflict_reconverges(self) -> None:
+        alpha = self._register("Alpha")
+        beta = self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        self._create_canvas("Alpha board")
+        self.page.route(
+            self.COMMANDS,
+            lambda route: route.fulfill(
+                status=409,
+                json={"error": {"message": "conflict", "code": "conflict"}},
+            ),
+        )
+        self.page.click("#canvas-board-add")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存冲突")
+
+        opened = self.h.action(beta, "open", expected_counter=0)
+        assert opened.status == 200, opened.text
+        self._refresh_and_wait()
+        expect(self.page.locator("#list-error")).to_contain_text("未收敛")
+        expect(self.page.locator("#canvas-fork")).to_be_visible()
+
+        # 另存成功后草稿已经在服务端落地；本页必须重新读取真实当前项目，
+        # 而不是继续展示已经失效的未收敛说明。
+        self.page.click("#canvas-fork")
+        answer_dialog(self.page, "Y 分支")
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        self.assertEqual(self._server_current(), beta)
+        canvases = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{alpha}/canvases",
+            token=self.h.token,
+        )
+        assert canvases.status == 200, canvases.text
+        self.assertIn("Y 分支", [row["name"] for row in canvases.json["canvases"]])
+
+    def test_an_unwritable_conflict_is_not_offered_or_sent_as_a_fork(self) -> None:
+        self._register("Alpha")
+        beta = self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        self._create_canvas("Alpha board")
+        self.page.route(
+            self.COMMANDS,
+            lambda route: route.fulfill(
+                status=409,
+                json={"error": {"message": "conflict", "code": "conflict"}},
+            ),
+        )
+        self.page.click("#canvas-board-add")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存冲突")
+
+        opened = self.h.action(beta, "open", expected_counter=0)
+        assert opened.status == 200, opened.text
+        self._refresh_and_wait()
+        # 项目仍可写时，另存分支是有效建议（正常对照）。
+        expect(self.page.locator("#list-error")).to_contain_text("另存分支")
+
+        # 源项目随后断开：已知不可写时，说明不再引导另存，点击也不发请求。
+        self.directories["Alpha"].rmdir()
+        self._refresh_and_wait()
+        expect(self._row("Alpha").locator(".state-badge")).to_have_text("已断开")
+        error = self.page.locator("#list-error")
+        expect(error).to_contain_text("未收敛")
+        expect(error).to_contain_text("不可写")
+        expect(error).not_to_contain_text("另存分支")
+
+        forks: list = []
+        self.page.on(
+            "request",
+            lambda request: forks.append(request.url)
+            if request.method == "POST" and request.url.endswith("/fork")
+            else None,
+        )
+        self.page.click("#canvas-fork")
+        self._settle()
+        expect(self.page.locator("#dpb-dialog")).to_have_count(0)
+        expect(self.page.locator("#canvas-error")).to_contain_text("不可写")
+        self.assertEqual(forks, [])
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存冲突")
+        expect(self.page.locator("#canvas-fork")).to_be_visible()
+        self.assertTrue(self._leave_page_is_blocked())
+
+    # -- S06：工作面板不显示旧项目详情 --------------------------------------
+
+    def _create_work_request(self, name: str, title: str) -> str:
+        """通过真实 API 建一个带已确认上下文的项目任务。"""
+        project = self.projects[name]
+        document = {
+            "name": "任务画布",
+            "boards": [
+                {
+                    "id": "b1",
+                    "name": "首页",
+                    "width": 1200,
+                    "height": 800,
+                    "nodes": [
+                        {
+                            "id": "n1",
+                            "type": "text",
+                            "children": [],
+                            "props": {"text": "标题"},
+                            "layout": {"x": 40, "y": 40, "width": 240, "height": 40, "z": 0},
+                        }
+                    ],
+                    "flowEdges": [],
+                    "scheme": None,
+                }
+            ],
+        }
+        created = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{project}/actions/canvases",
+            method="POST",
+            body={
+                "operation": {
+                    "operationId": f"op_t169_canvas_{name.lower()}",
+                    "payload": {"action": "canvases"},
+                },
+                "name": "任务画布",
+                "document": document,
+            },
+            token=self.h.token,
+            origin=self.origin,
+        )
+        assert created.status == 200, created.text
+        canvas_id = created.json["result"]["canvas"]["canvasId"]
+        built = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{project}/actions/canvases/{canvas_id}/contexts",
+            method="POST",
+            body={
+                "operation": {
+                    "operationId": f"op_t169_context_{name.lower()}",
+                    "payload": {"action": "contexts"},
+                },
+                "boardId": "b1",
+                "nodeIds": ["n1"],
+            },
+            token=self.h.token,
+            origin=self.origin,
+        )
+        assert built.status == 200, built.text
+        selection = built.json["result"]
+        confirmed = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{project}/actions/canvases/{canvas_id}/confirm",
+            method="POST",
+            body={
+                "operation": {
+                    "operationId": f"op_t169_confirm_{name.lower()}",
+                    "payload": {"action": "confirm"},
+                },
+                "selectionId": selection["selectionId"],
+                "digest": selection["digest"],
+            },
+            token=self.h.token,
+            origin=self.origin,
+        )
+        assert confirmed.status == 200, confirmed.text
+        request = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{project}/actions/requests",
+            method="POST",
+            body={
+                "operation": {
+                    "operationId": f"op_t169_request_{name.lower()}",
+                    "payload": {"action": "requests", "title": title},
+                },
+                "title": title,
+                "goal": "验证旧项目详情不会留在新项目面板",
+                "targetStack": "static-html",
+                "contextSelectionId": selection["selectionId"],
+                "plan": {"reuse": [], "adapt": [], "new": []},
+                "allowedActions": ["read-context", "propose-source"],
+            },
+            token=self.h.token,
+            origin=self.origin,
+        )
+        assert request.status == 200, request.text
+        return request.json["result"]["requestId"]
+
+    def test_a_new_projects_work_panel_does_not_show_the_old_detail(self) -> None:
+        self._register("Alpha")
+        self._register("Beta")
+        title = "Alpha 任务详情"
+        self._create_work_request("Alpha", title)
+        self._open_page()
+        self._open_capability("Alpha", "work")
+        expect(self.page.locator("#work-list button")).to_have_count(1)
+        self.page.locator("#work-list button").first.click()
+        expect(self.page.locator("#work-detail")).to_be_visible()
+        expect(self.page.locator("#work-detail-heading")).to_have_text(title)
+
+        # 切到 Beta 后重开任务面板：Beta 还没有任务，旧详情不能残留。
+        self._open_project("Beta")
+        self._open_capability("Beta", "work")
+        expect(self.page.locator("#work-list")).to_contain_text("还没有任务请求")
+        expect(self.page.locator("#work-detail")).to_be_hidden()
+
+        # 正常对照：返回 Alpha 并选中任务，详情仍照常显示。
+        self._open_project("Alpha")
+        self._open_capability("Alpha", "work")
+        self.page.locator("#work-list button").first.click()
+        expect(self.page.locator("#work-detail")).to_be_visible()
+        expect(self.page.locator("#work-detail-heading")).to_have_text(title)
+
+    # -- S07：同画布改选/换画板/重开后的上下文代次 -------------------------
+
+    def _api_canvas_with_two_nodes(self, name: str = "Alpha") -> str:
+        """真实 API 建一张两个分离节点的画布，避免拖动/重叠干扰点选。"""
+        project = self.projects[name]
+        document = {
+            "name": "双节点画布",
+            "boards": [
+                {
+                    "id": "b1",
+                    "name": "首页",
+                    "width": 1200,
+                    "height": 800,
+                    "nodes": [
+                        {
+                            "id": "n_left",
+                            "type": "text",
+                            "children": [],
+                            "props": {"text": "左"},
+                            "layout": {"x": 40, "y": 40, "width": 200, "height": 40, "z": 0},
+                        },
+                        {
+                            "id": "n_right",
+                            "type": "text",
+                            "children": [],
+                            "props": {"text": "右"},
+                            "layout": {"x": 400, "y": 40, "width": 200, "height": 40, "z": 1},
+                        },
+                    ],
+                    "flowEdges": [],
+                    "scheme": None,
+                }
+            ],
+        }
+        created = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{project}/actions/canvases",
+            method="POST",
+            body={
+                "operation": {
+                    "operationId": "op_t169_two_nodes_canvas",
+                    "payload": {"action": "canvases"},
+                },
+                "name": document["name"],
+                "document": document,
+            },
+            token=self.h.token,
+            origin=self.origin,
+        )
+        assert created.status == 200, created.text
+        return created.json["result"]["canvas"]["canvasId"]
+
+    def _open_two_node_canvas(self) -> None:
+        self._open_capability("Alpha", "canvas")
+        expect(self.page.locator(".canvas-node")).to_have_count(2)
+
+    def _add_board_and_wait(self) -> str:
+        before = self.page.evaluate(
+            "() => document.querySelector('#canvas-board').value"
+        )
+        self.page.click("#canvas-board-add")
+        self.page.wait_for_function(
+            """(value) => {
+              const select = document.querySelector('#canvas-board');
+              return select && select.options.length === 2 && select.value !== value;
+            }""",
+            arg=before,
+        )
+        return self.page.evaluate(
+            "() => document.querySelector('#canvas-board').value"
+        )
+
+    def _hold_first(self, pattern: str) -> list:
+        held: list = []
+
+        def hold(route) -> None:
+            if held:
+                route.continue_()
+                return
+            response = route.fetch()
+            held.append((route, response))
+
+        self.page.route(pattern, hold)
+        return held
+
+    def test_a_late_context_build_cannot_replace_a_newer_selection(self) -> None:
+        self._register("Alpha")
+        self._api_canvas_with_two_nodes()
+        self._open_page()
+        self._open_two_node_canvas()
+        self.page.locator('[data-node-id="n_left"]').click()
+        held = self._hold_first("**/actions/canvases/*/contexts")
+        self.page.click("#context-build")
+        self._wait_for(lambda: held, "the held first context build")
+
+        # 用户改选另一个对象：旧选择的应答到达时，操作上下文已经不是它。
+        self.page.locator('[data-node-id="n_right"]').click()
+        context = self.page.locator("#context-state")
+        expect(context).to_have_text("还没有上下文选择。")
+        seen = self._watch_responses("/contexts")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "the stale context build after reselecting")
+        expect(context).to_have_text("还没有上下文选择。")
+        expect(self.page.locator("#context-error")).to_be_hidden()
+
+        # 正常对照：光标下的新选择可以重新建立并确认。
+        self.page.click("#context-build")
+        expect(context).to_contain_text("草稿")
+        self.page.click("#context-confirm")
+        expect(context).to_contain_text("已确认")
+
+    def test_a_late_context_build_cannot_replace_a_new_board(self) -> None:
+        self._register("Alpha")
+        self._api_canvas_with_two_nodes()
+        self._open_page()
+        self._open_two_node_canvas()
+        self.page.locator('[data-node-id="n_left"]').click()
+        held = self._hold_first("**/actions/canvases/*/contexts")
+        self.page.click("#context-build")
+        self._wait_for(lambda: held, "the held first context build")
+
+        # 同一画布换到另一个画板就是另一个操作上下文。
+        self._add_board_and_wait()
+        context = self.page.locator("#context-state")
+        expected = context.inner_text()
+        seen = self._watch_responses("/contexts")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "the stale context build after a board change")
+        expect(context).to_have_text(expected)
+
+    def test_a_late_context_build_cannot_reopen_into_a_closed_panel(self) -> None:
+        self._register("Alpha")
+        self._api_canvas_with_two_nodes()
+        self._open_page()
+        self._open_two_node_canvas()
+        self.page.locator('[data-node-id="n_left"]').click()
+        held = self._hold_first("**/actions/canvases/*/contexts")
+        self.page.click("#context-build")
+        self._wait_for(lambda: held, "the held context build")
+
+        # 关闭再打开画布面板：旧面板代次的应答不能再写进新面板。
+        self.page.click("#canvas-close")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        self._open_capability("Alpha", "canvas")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text(
+            "已载入服务端状态"
+        )
+        expect(self.page.locator(".canvas-node")).to_have_count(2)
+        context = self.page.locator("#context-state")
+        expect(context).to_have_text("还没有上下文选择。")
+        seen = self._watch_responses("/contexts")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "the stale context build after reopen")
+        expect(context).to_have_text("还没有上下文选择。")
+
+    def test_a_late_context_confirmation_cannot_replace_a_newer_selection(self) -> None:
+        self._register("Alpha")
+        self._api_canvas_with_two_nodes()
+        self._open_page()
+        self._open_two_node_canvas()
+        self.page.locator('[data-node-id="n_left"]').click()
+        self.page.click("#context-build")
+        context = self.page.locator("#context-state")
+        expect(context).to_contain_text("草稿")
+        held = self._hold_first("**/actions/canvases/*/confirm")
+        self.page.click("#context-confirm")
+        self._wait_for(lambda: held, "the held first confirmation")
+
+        # 确认在途时用户改选并建立新选择；旧确认不能把界面退回旧选择。
+        self.page.locator('[data-node-id="n_right"]').click()
+        built = self._watch_responses("/contexts")
+        self.page.click("#context-build")
+        self._settle_response(built, "the newer context build")
+        expect(context).to_contain_text("草稿")
+        newer = context.inner_text()
+        seen = self._watch_responses("/confirm")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "the stale context confirmation")
+        expect(context).to_have_text(newer)
+        expect(context).to_contain_text("草稿")
+
+        # 新选择仍可正常确认。
+        self.page.click("#context-confirm")
+        expect(context).to_contain_text("已确认")
+        self.assertIn(re.search(r"选择 (\S+)", newer).group(1), context.inner_text())
+
+    # -- S08：画布快照预览的读取代次 ----------------------------------------
+
+    SNAPSHOT_PREVIEW = re.compile(
+        r"/api/v1/projects/[^/]+/canvases/[^/]+/snapshot\?"
+    )
+
+    def _canvas_with_two_boards(self) -> tuple[str, str, str]:
+        self._open_capability("Alpha", "canvas")
+        canvas_id = self._create_canvas("Alpha board")
+        first_board = self.page.locator("#canvas-board option").nth(0).get_attribute(
+            "value"
+        )
+        second_board = self._add_board_and_wait()
+        self.assertNotEqual(first_board, second_board)
+        self.page.select_option("#canvas-board", first_board)
+        return canvas_id, first_board, second_board
+
+    def test_a_late_snapshot_preview_cannot_paint_over_a_new_board(self) -> None:
+        self._register("Alpha")
+        self._open_page()
+        _canvas_id, first_board, second_board = self._canvas_with_two_boards()
+        self.page.select_option("#canvas-board", first_board)
+        held = self._hold_first(self.SNAPSHOT_PREVIEW)
+        self.page.click("#canvas-snapshot")
+        self._wait_for(lambda: held, "the held snapshot preview")
+
+        # 预览在途时换画板；旧画板的迟到成功不能写回新画板的预览区。
+        self.page.select_option("#canvas-board", second_board)
+        seen = self._watch_responses("/snapshot?")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "the stale preview after a board change")
+        expect(self.page.locator("#canvas-snapshot-frame")).to_be_hidden()
+        expect(self.page.locator("#canvas-snapshot-note")).to_have_text("")
+        expect(self.page.locator("#canvas-error")).to_be_hidden()
+
+    def test_a_late_snapshot_preview_cannot_paint_over_a_newer_request(self) -> None:
+        self._register("Alpha")
+        self._open_page()
+        self._canvas_with_two_boards()
+        first = self.page.evaluate(
+            "() => document.querySelector('#canvas-board').value"
+        )
+        held = self._hold_first(self.SNAPSHOT_PREVIEW)
+        self.page.click("#canvas-snapshot")
+        self._wait_for(lambda: held, "the held first preview")
+
+        # 画布内容变化后发起新的预览请求；旧请求的迟到成功与失败都不能
+        # 改写更新请求已经显示的结果。
+        self.page.locator(".canvas-node").first.click()
+        self.page.click("#canvas-duplicate")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("已保存")
+        self.page.click("#canvas-snapshot")
+        note = self.page.locator("#canvas-snapshot-note")
+        expect(self.page.locator("#canvas-snapshot-frame")).to_be_visible()
+        newer = note.inner_text()
+        self.assertIn("画板", newer)
+        self.assertEqual(
+            self.page.evaluate("() => document.querySelector('#canvas-board').value"),
+            first,
+        )
+
+        seen = self._watch_responses("/snapshot?")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "the stale preview success")
+        expect(note).to_have_text(newer)
+
+        # 再来一次：更新的请求成功后，旧请求的迟到失败也不画错误。
+        held2 = self._hold_first(self.SNAPSHOT_PREVIEW)
+        self.page.click("#canvas-snapshot")
+        self._wait_for(lambda: held2, "the held third preview")
+        # 复制后的节点仍处于选中状态；再复制一次就产生新的画布内容。
+        self.page.click("#canvas-duplicate")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("已保存")
+        before = note.inner_text()
+        self.page.click("#canvas-snapshot")
+        expect(note).not_to_have_text(before)
+        expect(self.page.locator("#canvas-snapshot-frame")).to_be_visible()
+        newest = note.inner_text()
+        seen_failure = self._watch_responses("/snapshot?")
+        held2[0][0].fulfill(
+            status=500,
+            json={"error": {"message": "boom", "code": "internal"}},
+        )
+        self._settle_response(seen_failure, "the stale preview failure")
+        expect(note).to_have_text(newest)
+        expect(self.page.locator("#canvas-error")).to_be_hidden()
+
+    def test_a_late_snapshot_preview_cannot_reopen_into_a_closed_panel(self) -> None:
+        self._register("Alpha")
+        self._open_page()
+        self._canvas_with_two_boards()
+        held = self._hold_first(self.SNAPSHOT_PREVIEW)
+        self.page.click("#canvas-snapshot")
+        self._wait_for(lambda: held, "the held preview before close")
+        self.page.click("#canvas-close")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+
+        # 重新打开同一个项目同一个画布：旧面板代次的预览不能写回。
+        self._open_capability("Alpha", "canvas")
+        expect(self.page.locator("#canvas-snapshot-note")).to_have_text("")
+        seen = self._watch_responses("/snapshot?")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "the stale preview after close and reopen")
+        expect(self.page.locator("#canvas-snapshot-frame")).to_be_hidden()
+        expect(self.page.locator("#canvas-snapshot-note")).to_have_text("")
+
+    def test_unrelated_reads_still_finish_while_a_preview_is_held(self) -> None:
+        self._register("Alpha")
+        self._open_page()
+        self._canvas_with_two_boards()
+        held = self._hold_first(self.SNAPSHOT_PREVIEW)
+        self.page.click("#canvas-snapshot")
+        self._wait_for(lambda: held, "the held preview")
+
+        # 预览是独立读取族：画布重载不能被它拖住或误杀。
+        self.page.click("#canvas-reload")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text(
+            "已载入服务端状态"
+        )
+        seen = self._watch_responses("/snapshot?")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "the preview after an unrelated reload")
+        expect(self.page.locator("#canvas-snapshot-frame")).to_be_visible()
+        expect(self.page.locator("#canvas-snapshot-note")).to_contain_text("画板")
+
+    # -- S09：迟到的永久删除不清另一个项目的生命周期选择 -------------------
+
+    def test_a_late_hard_delete_keeps_the_other_projects_lifecycle_selection(
+        self,
+    ) -> None:
+        alpha = self._register("Alpha")
+        self._register("Beta")
+        first = self._import("Alpha", "alpha.md", "# Alpha\n")
+        second = self._import("Beta", "beta.md", "# Beta\n")
+        self._open_page()
+        self._open_capability("Alpha", "life")
+        self.page.locator("#life-list button", has_text=first["name"]).click()
+        expect(self.page.locator("#life-detail")).to_be_visible()
+        self.page.click("#life-delete")
+        expect(self.page.locator("#life-delete-confirm")).to_be_visible()
+
+        # 删除已真实完成；应答仍在路上。
+        held: list = []
+
+        def hold_delete(route) -> None:
+            response = route.fetch()
+            held.append((route, response))
+
+        self.page.route(
+            f"**/api/v1/projects/{alpha}/actions/assets/{first['assetId']}/hard-delete",
+            hold_delete,
+        )
+        self.page.click("#life-delete-confirm-button")
+        self._wait_for(lambda: held, "the in-flight hard delete")
+        self.assertIsNone(self.h.runtime.store.asset(first["assetId"]))
+
+        # 用户已经在 Beta 选中另一个生命周期项。
+        self._open_project("Beta")
+        self._open_capability("Beta", "life")
+        self.page.locator("#life-list button", has_text=second["name"]).click()
+        expect(self.page.locator("#life-detail")).to_be_visible()
+        expect(self.page.locator("#life-detail-name")).to_have_text(second["name"])
+
+        # A 的旧完成链恢复执行，不能清掉 B 的详情与选择。
+        seen = self._watch_responses("/hard-delete")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "the late hard-delete reply")
+        expect(self.page.locator("#life-detail")).to_be_visible()
+        expect(self.page.locator("#life-detail-name")).to_have_text(second["name"])
+        expect(self.page.locator("#life-archive")).to_be_visible()
+        self.assertIsNotNone(self.h.runtime.store.asset(second["assetId"]))
+
+        # 正常对照：同一项目里真正完成的删除仍清掉刚删除的详情。
+        self.page.click("#life-delete")
+        expect(self.page.locator("#life-delete-confirm")).to_be_visible()
+        self.page.click("#life-delete-confirm-button")
+        expect(self.page.locator("#life-detail")).to_be_hidden()
+        self._wait_for(
+            lambda: self.h.runtime.store.asset(second["assetId"]) is None,
+            "the Beta asset deletion",
+        )
+
+    # -- S10：迟到的创建应答不替换已选画布与其草稿 -------------------------
+
+    def test_a_late_canvas_creation_keeps_the_selected_canvas_and_its_draft(
+        self,
+    ) -> None:
+        self._register("Alpha")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        first = self._create_canvas("W 画布")
+        second = self._create_second_canvas(first, "Y 画布")
+        # 两段详情都以同一句“已载入服务端状态”收尾，选择控件的值也早于详情
+        # 落地；用服务端真实的 board 身份确认目标画布已经呈现。
+        boards = {}
+        for canvas in (first, second):
+            document = http_request(
+                self.h.runtime,
+                f"/api/v1/projects/{self.projects['Alpha']}/canvases/{canvas}",
+                token=self.h.token,
+            )
+            assert document.status == 200, document.text
+            boards[canvas] = document.json["document"]["boards"][0]["id"]
+
+        # 回到 W，在 W 的视图上发起新建 X。
+        self.page.select_option("#canvas-select", first)
+        expect(self.page.locator("#canvas-board")).to_have_value(boards[first])
+        expect(self.page.locator("#canvas-save-state")).to_contain_text(
+            "已载入服务端状态"
+        )
+        held: list = []
+
+        def hold_create(route) -> None:
+            response = route.fetch()
+            held.append((route, response))
+
+        self.page.route(
+            "**/api/v1/projects/*/actions/canvases", hold_create
+        )
+        self.page.fill("#canvas-name", "X 画布")
+        self.page.click("#canvas-create")
+        self._wait_for(lambda: held, "the in-flight canvas creation")
+        self.assert_is_new_canvas_on_server("Alpha", "X 画布")
+
+        # 创建在途时用户已切到 Y，并在 Y 上留下未确认的草稿。必须等 Y 的
+        # 详情落地：公开画板仍是 W 时点击新建画板，命令会落向 W，随后被
+        # Y 的载入清掉，草稿与重试入口都不再出现。
+        self.page.select_option("#canvas-select", second)
+        expect(self.page.locator("#canvas-board")).to_have_value(boards[second])
+        expect(self.page.locator("#canvas-save-state")).to_contain_text(
+            "已载入服务端状态"
+        )
+        self._make_a_dirty_draft()
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存失败")
+
+        # X 的应答迟到：不能替换 Y，也不能清掉 Y 的草稿或改变选择。
+        seen = self._watch_responses("/actions/canvases")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "the late canvas creation reply")
+        expect(self.page.locator("#canvas-select")).to_have_value(second)
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存失败")
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        self.assertTrue(self._leave_page_is_blocked())
+
+        # 回到 X 时读取的是服务端真实创建结果。
+        self.page.unroute(self.COMMANDS)
+        self.page.click("#canvas-retry")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("已保存")
+        expect(self.page.locator("#canvas-select option")).to_have_count(3)
+        created = self.page.evaluate(
+            """() => {
+              const option = Array.from(
+                document.querySelectorAll('#canvas-select option')
+              ).find((row) => row.textContent.includes('X 画布'));
+              return option ? option.value : '';
+            }"""
+        )
+        self.assertTrue(created)
+        self.page.select_option("#canvas-select", created)
+        expect(self.page.locator("#canvas-select")).to_have_value(created)
+        expect(self.page.locator(".canvas-node")).to_have_count(1)
+
+    def assert_is_new_canvas_on_server(self, name: str, canvas_name: str) -> None:
+        canvases = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{self.projects[name]}/canvases",
+            token=self.h.token,
+        )
+        assert canvases.status == 200, canvases.text
+        self.assertIn(canvas_name, [row["name"] for row in canvases.json["canvases"]])
+
+    # -- S11：关闭等待期间会话失效，终态页面不再恢复入口 -------------------
+
+    def test_a_session_failure_during_close_keeps_the_terminal_page_closed(
+        self,
+    ) -> None:
+        self._register("Alpha")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        self._create_canvas("Alpha board")
+        self._make_a_dirty_draft()
+
+        # 关闭会先尝试保存；真实服务端判定会话失效，探活同样 401。
+        self.page.route(
+            self.COMMANDS,
+            lambda route: route.fulfill(
+                status=401,
+                json={"error": {"message": "expired", "code": "unauthorized"}},
+            ),
+        )
+        self.page.route(
+            "**/api/v1/status",
+            lambda route: route.fulfill(
+                status=401,
+                json={"error": {"message": "expired", "code": "unauthorized"}},
+            ),
+        )
+        self.page.click("#canvas-close")
+        expect(self.page.locator("#dpb-dialog")).to_contain_text("丢弃")
+        self.page.locator("#dpb-dialog .dialog-ok").click()
+        expect(self.page.locator("#session-error")).to_be_visible()
+        expect(self.page.locator("#session-error")).to_be_focused()
+
+        # 旧关闭链恢复执行时不能重新显示任何认证入口。
+        expect(self.page.locator("#workspace-header")).to_be_hidden()
+        expect(self.page.locator("#workspace-overview")).to_be_hidden()
+        expect(self.page.locator("#workspace-welcome")).to_be_hidden()
+        expect(self.page.locator("#project-panel")).to_be_hidden()
+        expect(self.page.locator("#add-panel")).to_be_hidden()
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        self._settle()
+        expect(self.page.locator("#workspace-header")).to_be_hidden()
+        expect(self.page.locator("#workspace-overview")).to_be_hidden()
+        expect(self.page.locator("#session-error")).to_be_focused()
+
+        # 失效会话的清理不是用户确认丢弃：页内草稿仍保留离页保护，
+        # 页面也不能再发出写入。
+        self.assertTrue(self._leave_page_is_blocked())
+        before = len(self.command_requests)
+        self.page.evaluate("() => document.querySelector('#canvas-retry').click()")
+        self._settle()
+        self.assertEqual(len(self.command_requests), before)
+
+        # 新页面不恢复旧草稿。
+        other = _BROWSER.new_page()
+        self.addCleanup(other.close)
+        other.goto(self.origin + "/app.html")
+        expect(other.locator("#session-error")).to_be_visible()
+        expect(other.locator("#canvas-panel")).to_be_hidden()
+        self.assertFalse(
+            other.evaluate(
+                """() => {
+                  const event = new Event('beforeunload', { cancelable: true });
+                  window.dispatchEvent(event);
+                  return event.defaultPrevented;
+                }"""
+            )
+        )
+
+    # -- 2026-11-30 剩余问题 C1：跨项目旧载荷 ------------------------------
+
+    def test_switching_to_an_empty_canvas_project_clears_the_previous_stage(
+        self,
+    ) -> None:
+        self._register("Alpha")
+        beta = self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        self._create_canvas("Alpha board")
+        expect(self.page.locator(".canvas-node")).to_have_count(1)
+        alpha_stage = self.page.locator("#canvas-stage").inner_text()
+        self.assertNotEqual(alpha_stage, "")
+
+        # 服务端对 Beta 的真实回答是空画布列表，不是被扣住或失败的读取。
+        listing = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{beta}/canvases",
+            token=self.h.token,
+        )
+        self.assertEqual(listing.status, 200, listing.text)
+        self.assertEqual(listing.json["canvases"], [])
+
+        self._open_capability("Beta", "canvas")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text(
+            "还没有画布"
+        )
+        expect(self.page.locator("#canvas-select option")).to_have_count(0)
+        expect(self.page.locator(".canvas-node")).to_have_count(0)
+        expect(self.page.locator("#canvas-stage")).to_have_text("")
+        expect(self.page.locator("#canvas-heading")).to_contain_text("Beta")
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+
+    def test_opening_another_project_does_not_show_the_previous_asset_list(
+        self,
+    ) -> None:
+        self._register("Alpha")
+        beta = self._register("Beta")
+        self._import("Alpha", "alpha-only.md", "# Alpha\n")
+        self._open_page()
+        self._open_capability("Alpha", "assets")
+        expect(self.page.locator(".asset-name")).to_have_text("alpha-only.md")
+
+        held: list = []
+        self.page.route(
+            f"**/api/v1/projects/{beta}/assets",
+            lambda route: held.append(route),
+        )
+        self._open_capability("Beta", "assets")
+        self._wait_for(lambda: held, "the held Beta asset list")
+        expect(self.page.locator("#assets-heading")).to_contain_text("Beta")
+
+        # Beta 的列表仍在途：上一个项目的行不能以 Beta 的名义显示。
+        expect(self.page.locator(".asset-item")).to_have_count(0)
+        expect(self.page.locator("#asset-detail")).to_be_hidden()
+
+        held[0].continue_()
+        expect(self.page.locator("#assets-empty")).to_be_visible()
+        expect(self.page.locator(".asset-item")).to_have_count(0)
+        expect(self.page.locator("#assets-error")).to_be_hidden()
+
+    def test_a_settings_only_switch_does_not_leave_the_old_work_or_context(
+        self,
+    ) -> None:
+        self._register("Alpha")
+        beta = self._register("Beta")
+        title = "Alpha 任务详情"
+        self._create_work_request("Alpha", title)
+        self._open_page()
+
+        # Alpha 的任务详情与真实上下文可见。
+        self._open_capability("Alpha", "work")
+        self.page.locator("#work-list button").first.click()
+        expect(self.page.locator("#work-detail-heading")).to_have_text(title)
+        self._open_capability("Alpha", "canvas")
+        self._create_canvas("Alpha board")
+        self.page.locator(".canvas-node").first.click()
+        self.page.click("#context-build")
+        context = self.page.locator("#context-state")
+        expect(context).to_contain_text("草稿")
+        selection_id = re.search(r"选择 (\S+)", context.inner_text()).group(1)
+
+        # 设置面板遮住画布；它不是项目面板，切换时不能关闭。
+        self.page.click("#settings-open")
+        expect(self.page.locator("#settings-panel")).to_be_visible()
+        self._open_project("Beta")
+        expect(self.page.locator("#settings-panel")).to_be_visible()
+
+        held: list = []
+        self.page.route(
+            f"**/api/v1/projects/{beta}/requests",
+            lambda route: held.append(route),
+        )
+        self._open_capability("Beta", "work")
+        self._wait_for(lambda: held, "the held Beta work list")
+
+        # Beta 的读取仍在途：旧详情、旧列表和旧选择都不能暂时露出来，
+        # 因此用户也无法从这个界面组成以 Beta 为目标的旧请求。
+        expect(self.page.locator("#work-detail")).to_be_hidden()
+        expect(self.page.locator("#work-list button")).to_have_count(0)
+        self.assertNotIn(title, self.page.locator("#work-list").inner_text())
+        expect(self.page.locator("#work-consent")).to_be_hidden()
+
+        sent: list = []
+        self.page.on(
+            "request",
+            lambda request: sent.append(request.url)
+            if "/actions/requests/" in request.url
+            else None,
+        )
+        self.page.evaluate("() => document.querySelector('#work-consent').click()")
+        self._settle()
+
+        held[0].continue_()
+        expect(self.page.locator("#work-list")).to_contain_text("还没有任务请求")
+
+        # 被设置面板遮住的上下文也不能以 Beta 画布的名义显示。
+        self._open_capability("Beta", "canvas")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text(
+            "还没有画布"
+        )
+        expect(self.page.locator("#context-state")).to_have_text(
+            "还没有上下文选择。"
+        )
+        expect(self.page.locator("#context-content li")).to_have_count(0)
+        self.assertNotIn(selection_id, self.page.locator("#context-state").inner_text())
+        self.assertEqual(sent, [])
+        self.assertEqual(self._server_current(), beta)
+
+    # -- 2026-11-30 剩余问题 C5：会话终态后的迟到探活 -----------------------
+
+    def test_a_late_probe_cannot_reopen_registration_after_a_failed_session(
+        self,
+    ) -> None:
+        self._open_page()
+        probe_dir = self.h.make_directory("probe-c5")
+        held: list = []
+
+        def hold_probe(route) -> None:
+            if held:
+                route.continue_()
+                return
+            held.append((route, route.fetch()))
+
+        self.page.route("**/api/v1/projects/probe", hold_probe)
+        self.page.fill("#project-path", str(probe_dir))
+        self.page.click("#probe-button")
+        self._wait_for(lambda: held, "the held directory probe")
+        expect(self.page.locator("#candidate")).to_be_hidden()
+
+        # 另一个请求让页面进入终态；probe 的应答仍在路上。
+        self._fail_the_session()
+        expect(self.page.locator("#session-error")).to_be_visible()
+        expect(self.page.locator("#session-error")).to_be_focused()
+
+        held[0][0].fulfill(response=held[0][1])
+        self._settle()
+        expect(self.page.locator("#candidate")).to_be_hidden()
+        expect(self.page.locator("#add-panel")).to_be_hidden()
+        expect(self.page.locator("#session-error")).to_be_focused()
+        expect(self.page.locator("#register-button")).not_to_be_focused()
+        self.assertNotIn("目录已检查", self.page.locator("#live").inner_text())
+
+    def test_a_late_rebind_probe_cannot_open_a_dialog_after_a_failed_session(
+        self,
+    ) -> None:
+        self._register("Alpha")
+        self._open_page()
+        self.directories["Alpha"].rmdir()
+        self._refresh_and_wait()
+        expect(self._row("Alpha").locator(".state-badge")).to_have_text("已断开")
+
+        replacement = self.h.make_directory("moved-alpha")
+        held: list = []
+
+        def hold_probe(route) -> None:
+            if held:
+                route.continue_()
+                return
+            held.append((route, route.fetch()))
+
+        self.page.route("**/api/v1/projects/probe", hold_probe)
+        row_action(self._row("Alpha"), "rebind").click()
+        answer_dialog(self.page, str(replacement))
+        self._wait_for(lambda: held, "the held rebind probe")
+
+        self._fail_the_session()
+        expect(self.page.locator("#session-error")).to_be_visible()
+
+        rebinds: list = []
+        self.page.on(
+            "request",
+            lambda request: rebinds.append(request.url)
+            if request.method == "POST" and "/actions/rebind" in request.url
+            else None,
+        )
+        held[0][0].fulfill(response=held[0][1])
+        self._settle()
+        expect(self.page.locator("#dpb-dialog")).to_have_count(0)
+        expect(self.page.locator("#session-error")).to_be_focused()
+        self.assertEqual(rebinds, [])
+
+    # -- 2026-11-30 剩余问题 C2/C6：确认范围与 fork 快照 -------------------
+
+    def _canvas_document(self, project_id: str, canvas_id: str) -> dict:
+        response = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{project_id}/canvases/{canvas_id}",
+            token=self.h.token,
+        )
+        self.assertEqual(response.status, 200, response.text)
+        return response.json["document"]
+
+    def test_a_confirmed_discard_does_not_release_edits_made_before_the_open_reply(
+        self,
+    ) -> None:
+        alpha = self._register("Alpha")
+        beta = self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        canvas_id = self._create_canvas("Alpha board")
+
+        # 确认时存在的旧编辑：只拒绝含 board-resize 的命令批次，使“是否
+        # 在确认后又被自动提交”不再依赖防抖与回包谁先到。
+        def refuse_the_confirmed_batch(route) -> None:
+            if "board-resize" in (route.request.post_data or ""):
+                route.fulfill(
+                    status=500,
+                    json={"error": {"message": "boom", "code": "internal"}},
+                )
+            else:
+                route.continue_()
+
+        self.page.route(self.COMMANDS, refuse_the_confirmed_batch)
+        expect(self.page.locator("#board-width")).to_have_value("1200")
+        self.page.fill("#board-width", "1300")
+        self.page.click("#board-resize")
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存失败")
+
+        held = self._hold_open_replies()
+        self._row("Beta").locator(".open-button").click()
+        expect(self.page.locator("#dpb-dialog")).to_contain_text("丢弃")
+        self.page.locator("#dpb-dialog .dialog-ok").click()
+        self._wait_for(lambda: held, "the held Beta open")
+
+        # 确认之后的新编辑不属于这次丢弃。
+        self.page.locator(".canvas-node").first.click()
+        expect(self.page.locator("#prop-x")).to_have_value("48")
+        self.page.fill("#prop-x", "68")
+        self.page.dispatch_event("#prop-x", "change")
+
+        held[0][0].fulfill(response=held[0][1])
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        self.assertFalse(self._leave_page_is_blocked())
+        self.assertEqual(self._server_current(), beta)
+
+        document = self._canvas_document(alpha, canvas_id)
+        board = document["boards"][0]
+        self.assertEqual(board["width"], 1200)
+        self.assertEqual(board["nodes"][0]["layout"]["x"], 68)
+        bodies = [request.post_data or "" for request in self.command_requests]
+        self.assertTrue(any("node-move" in body for body in bodies), bodies)
+
+    def test_a_confirmed_discard_keeps_later_edits_when_they_cannot_save(
+        self,
+    ) -> None:
+        alpha = self._register("Alpha")
+        self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        canvas_id = self._create_canvas("Alpha board")
+        self._refuse_canvas_commands()
+        expect(self.page.locator("#board-width")).to_have_value("1200")
+        self.page.fill("#board-width", "1300")
+        self.page.click("#board-resize")
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+
+        held = self._hold_open_replies()
+        self._row("Beta").locator(".open-button").click()
+        expect(self.page.locator("#dpb-dialog")).to_contain_text("丢弃")
+        self.page.locator("#dpb-dialog .dialog-ok").click()
+        self._wait_for(lambda: held, "the held Beta open")
+
+        self.page.locator(".canvas-node").first.click()
+        self.page.fill("#prop-x", "68")
+        self.page.dispatch_event("#prop-x", "change")
+
+        held[0][0].fulfill(response=held[0][1])
+        expect(self.page.locator("#workspace-title")).to_have_text("Alpha")
+        expect(self.page.locator("#canvas-panel")).to_be_visible()
+        expect(self.page.locator("#list-error")).to_contain_text("未收敛")
+        expect(self.page.locator("#list-error")).to_contain_text("Beta")
+        expect(self.page.locator("#list-error")).to_contain_text("Alpha")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存失败")
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        self.assertTrue(self._leave_page_is_blocked())
+        document = self._canvas_document(alpha, canvas_id)
+        self.assertEqual(document["boards"][0]["width"], 1200)
+        self.assertEqual(document["boards"][0]["nodes"][0]["layout"]["x"], 48)
+
+        # 丢弃后的失败回包没有复活旧命令；重试只提交确认之后的新命令。
+        self.page.unroute(self.COMMANDS)
+        before = len(self.command_requests)
+        self.page.click("#canvas-retry")
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        self.assertFalse(self._leave_page_is_blocked())
+        document = self._canvas_document(alpha, canvas_id)
+        self.assertEqual(document["boards"][0]["width"], 1200)
+        self.assertEqual(document["boards"][0]["nodes"][0]["layout"]["x"], 68)
+        retried = [request.post_data or "" for request in self.command_requests[before:]]
+        self.assertTrue(any("node-move" in body for body in retried), retried)
+        self.assertFalse(any("board-width" in body for body in retried), retried)
+
+    def test_a_failed_open_keeps_the_confirmed_discard_and_later_edits_retryable(
+        self,
+    ) -> None:
+        alpha = self._register("Alpha")
+        self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        canvas_id = self._create_canvas("Alpha board")
+
+        # 确认时的旧编辑与确认后的新编辑都真实失败，确保“是否被静默消耗”
+        # 不依赖防抖与回包谁先到。
+        self._refuse_canvas_commands()
+        expect(self.page.locator("#board-width")).to_have_value("1200")
+        self.page.fill("#board-width", "1300")
+        self.page.click("#board-resize")
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+
+        held = self._hold_open_replies()
+        self._row("Beta").locator(".open-button").click()
+        expect(self.page.locator("#dpb-dialog")).to_contain_text("丢弃")
+        self.page.locator("#dpb-dialog .dialog-ok").click()
+        self._wait_for(lambda: held, "the held Beta open")
+
+        # 确认之后的新编辑不属于这次丢弃。
+        self.page.locator(".canvas-node").first.click()
+        expect(self.page.locator("#prop-x")).to_have_value("48")
+        self.page.fill("#prop-x", "68")
+        self.page.dispatch_event("#prop-x", "change")
+
+        # open 回包失败：本页仍停在 Alpha；确认时的旧命令必须恢复可重试，
+        # 确认后的新编辑也一并保留。
+        held[0][0].fulfill(
+            status=500,
+            json={"error": {"message": "boom", "code": "internal"}},
+        )
+        expect(self.page.locator("#workspace-title")).to_have_text("Alpha")
+        expect(self.page.locator("#list-error")).to_contain_text("切换项目失败")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存失败")
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        self.assertTrue(self._leave_page_is_blocked())
+
+        # 失败不消耗任何编辑：下一次切换先真正提交旧命令与新编辑。
+        self.page.unroute("**/api/v1/projects/*/actions/open")
+        self.page.unroute(self.COMMANDS)
+        self._row("Beta").locator(".open-button").click()
+        expect(self.page.locator("#dpb-dialog")).to_have_count(0)
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        self.assertFalse(self._leave_page_is_blocked())
+        document = self._canvas_document(alpha, canvas_id)
+        board = document["boards"][0]
+        self.assertEqual(board["width"], 1300)
+        self.assertEqual(board["nodes"][0]["layout"]["x"], 68)
+
+    def test_a_fork_reply_cannot_overwrite_edits_made_while_it_was_pending(
+        self,
+    ) -> None:
+        alpha = self._register("Alpha")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        original = self._create_canvas("X board")
+
+        # 既有 409 夹具：一条真实的草稿命令被拒绝，页面进入冲突。
+        self.page.route(
+            self.COMMANDS,
+            lambda route: route.fulfill(
+                status=409,
+                json={"error": {"message": "conflict", "code": "conflict"}},
+            ),
+        )
+        self.page.click("#canvas-board-add")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存冲突")
+        expect(self.page.locator("#canvas-fork")).to_be_visible()
+        expect(self.page.locator("#canvas-board option")).to_have_count(2)
+
+        held: list = []
+        self.page.route(
+            "**/api/v1/projects/*/actions/canvases/*/fork",
+            lambda route: held.append((route, route.fetch())),
+        )
+        forks: list = []
+        self.page.on(
+            "request",
+            lambda request: forks.append(request.url)
+            if request.method == "POST" and request.url.endswith("/fork")
+            else None,
+        )
+        self.page.click("#canvas-fork")
+        answer_dialog(self.page, "Y 分支")
+        self._wait_for(lambda: held, "the held fork reply")
+        self.assertEqual(len(forks), 1)
+
+        # fork 在途时新增第三个画板；它的保存仍被拒绝，只存在于本页草稿。
+        self.page.click("#canvas-board-add")
+        expect(self.page.locator("#canvas-board option")).to_have_count(3)
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存冲突")
+        self.assertTrue(self._leave_page_is_blocked())
+
+        route, response = held[0]
+        fork_canvas = response.json()["result"]["canvas"]["canvasId"]
+        route.fulfill(response=response)
+        self._settle()
+
+        # 发出时的快照不能接管新视图：画板、冲突状态与离页保护都还在。
+        expect(self.page.locator("#canvas-board option")).to_have_count(3)
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存冲突")
+        expect(self.page.locator("#canvas-fork")).to_be_visible()
+        self.assertTrue(self._leave_page_is_blocked())
+        expect(self.page.locator("#canvas-select")).to_have_value(original)
+        expect(self.page.locator("#canvas-select option")).to_have_count(2)
+        expect(self.page.locator("#live")).to_contain_text("仍保留")
+        self.assertEqual(len(forks), 1)
+
+        created = self._canvas_document(alpha, fork_canvas)
+        self.assertEqual(len(created["boards"]), 2)
+        self.assertNotIn("画板 3", json.dumps(created, ensure_ascii=False))
+        before = self._canvas_document(alpha, original)
+        self.assertEqual(len(before["boards"]), 1)
+
+        # 草稿仍在：冲突态只有另存入口，第二次另存携带本页三个画板。
+        self.page.unroute("**/api/v1/projects/*/actions/canvases/*/fork")
+        self.page.click("#canvas-fork")
+        answer_dialog(self.page, "Z 分支")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("已保存")
+        self.assertFalse(self._leave_page_is_blocked())
+        resumed = self._canvas_document(alpha, original)
+        self.assertEqual(len(resumed["boards"]), 1)
+        canvases = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{alpha}/canvases",
+            token=self.h.token,
+        )
+        self.assertEqual(canvases.status, 200, canvases.text)
+        z_canvas = next(
+            row["canvasId"]
+            for row in canvases.json["canvases"]
+            if row["name"] == "Z 分支"
+        )
+        forked_again = self._canvas_document(alpha, z_canvas)
+        self.assertEqual(len(forked_again["boards"]), 3)
+
+    # -- 2026-11-30 剩余问题 C7：createDocument 后续的目标上下文 -------------
+
+    def test_a_create_continuation_cannot_open_beta_with_an_alpha_asset(
+        self,
+    ) -> None:
+        alpha = self._register("Alpha")
+        self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "assets")
+        expect(self.page.locator("#assets-heading")).to_contain_text("Alpha")
+
+        held: list = []
+        self.page.route(
+            f"**/api/v1/projects/{alpha}/assets",
+            lambda route: held.append((route, route.fetch())),
+        )
+        self.page.click("#create-page")
+        self._wait_for(lambda: held, "the post-create Alpha asset list")
+        assets = held[0][1].json()["assets"]
+        pages = [asset for asset in assets if asset["kind"] == "page"]
+        self.assertTrue(pages, assets)
+        page_asset = pages[0]
+
+        document_requests: list = []
+        document_responses: list = []
+
+        def record_request(request) -> None:
+            if "/document/page" in request.url:
+                document_requests.append(request)
+
+        def record_response(response) -> None:
+            if "/document/page" in response.url:
+                document_responses.append(response)
+
+        self.page.on("request", record_request)
+        self.page.on("response", record_response)
+
+        # create 链仍在等自己的列表时，页面移到 Beta 并载入 Beta 的资产。
+        self._open_capability("Beta", "assets")
+        expect(self.page.locator("#assets-heading")).to_contain_text("Beta")
+        expect(self.page.locator("#assets-empty")).to_be_visible()
+
+        held[0][0].fulfill(response=held[0][1])
+        self._settle()
+
+        # 旧创建链不能把 Alpha 的资产拼到 Beta 路径上，也不能在 Beta 下
+        # 打开文档面板。
+        self.assertEqual(document_requests, [])
+        expect(self.page.locator("#document-panel")).to_be_hidden()
+        expect(self.page.locator("#assets-heading")).to_contain_text("Beta")
+        expect(self.page.locator("#assets-empty")).to_be_visible()
+        expect(self.page.locator("#assets-error")).to_be_hidden()
+
+        # 返回 Alpha 重读可见实际创建结果，并在原项目成功打开。
+        self.page.unroute(f"**/api/v1/projects/{alpha}/assets")
+        self._open_capability("Alpha", "assets")
+        expect(self.page.locator(".asset-item")).to_have_count(1)
+        expect(self.page.locator(".asset-name")).to_have_text(page_asset["name"])
+        self.page.locator(".asset-item .asset-select").click()
+        expect(self.page.locator("#asset-detail")).to_be_visible()
+        self.page.click("#asset-open-document")
+        expect(self.page.locator("#document-panel")).to_be_visible()
+        expect(self.page.locator("#document-scope")).to_contain_text("Alpha")
+        expect(self.page.locator("#document-error")).to_be_hidden()
+        expect(self.page.locator("#document-status")).to_contain_text("文档来自草稿")
+        self.assertEqual(len(document_requests), 1)
+        self.assertIn(
+            f"/projects/{alpha}/assets/{page_asset['assetId']}/document/",
+            document_requests[0].url,
+        )
+        self.assertEqual(document_responses[0].status, 200)
+        source = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{alpha}/assets/{page_asset['assetId']}"
+            "/document/page",
+            token=self.h.token,
+        )
+        self.assertEqual(source.status, 200, source.text)
+
+    def test_a_create_reply_does_not_replace_a_document_opened_meanwhile(
+        self,
+    ) -> None:
+        self._register("Alpha")
+        self._open_page()
+        self._open_capability("Alpha", "assets")
+        self.page.click("#create-page")
+        expect(self.page.locator("#document-panel")).to_be_visible()
+        expect(self.page.locator("#document-status")).to_contain_text("文档来自草稿")
+        first_name = self.page.inner_text("#document-heading")
+        self.page.click("#document-close")
+        expect(self.page.locator("#document-panel")).to_be_hidden()
+        expect(self.page.locator(".asset-item")).to_have_count(1)
+
+        held: list = []
+        self.page.route(
+            "**/api/v1/projects/*/actions/pages",
+            lambda route: held.append((route, route.fetch())),
+        )
+        self.page.click("#create-page")
+        self._wait_for(lambda: held, "the in-flight page creation")
+
+        # 同一项目里另开已有文档并输入；旧 create 的应答还没回来。
+        self.page.locator(".asset-item .asset-select").first.click()
+        expect(self.page.locator("#asset-detail")).to_be_visible()
+        self.page.click("#asset-open-document")
+        expect(self.page.locator("#document-panel")).to_be_visible()
+        expect(self.page.locator("#document-status")).to_contain_text("文档来自草稿")
+        manual = json.dumps({"name": "手工编辑", "nodes": []}, ensure_ascii=False)
+        self.page.fill("#document-text", manual)
+        expect(self.page.locator("#document-heading")).to_have_text(first_name)
+
+        held[0][0].fulfill(response=held[0][1])
+        self._settle()
+
+        # 旧 create 只更新列表并播报，不能清掉已打开的文档缓冲。
+        expect(self.page.locator("#document-heading")).to_have_text(first_name)
+        expect(self.page.locator("#document-text")).to_have_value(manual)
+        self.assertFalse(self.page.locator("#document-text").is_disabled())
+        expect(self.page.locator("#document-status")).to_contain_text("文档来自草稿")
+        expect(self.page.locator("#live")).to_contain_text("已创建")
+        expect(self.page.locator("#live")).to_contain_text("未被替换")
+
+        self.page.click("#document-close")
+        expect(self.page.locator(".asset-item")).to_have_count(2)
+        self.assertIn("新页面 2", self.page.locator(".asset-name").all_inner_texts())
+
+    # -- 2026-11-30 剩余问题 C4：旧列表应用跨 await 的时效 -----------------
+
+    def _start_two_list_reads_around_a_held_save(self) -> tuple[list, str]:
+        """真实服务端先后 open Beta/Alpha，让 L1 等在保存上、L2 读回 Alpha。"""
+        alpha = self._register("Alpha")
+        beta = self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        canvas_id = self._create_canvas("Alpha board")
+        self._make_a_dirty_draft()
+        self.page.unroute(self.COMMANDS)
+        held: list = []
+
+        def hold_first_save(route) -> None:
+            if held:
+                route.continue_()
+                return
+            held.append((route, route.fetch()))
+
+        self.page.route(self.COMMANDS, hold_first_save)
+        opened = self.h.action(beta, "open", expected_counter=0)
+        assert opened.status == 200, opened.text
+        self.page.click("#refresh-button")
+        self._wait_for(lambda: held, "the save started by the older list apply")
+
+        opened = self.h.action(alpha, "open", expected_counter=0)
+        assert opened.status == 200, opened.text
+        self._refresh_and_wait()
+        expect(self.page.locator("#workspace-title")).to_have_text("Alpha")
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        expect(self.page.locator("#canvas-panel")).to_be_visible()
+        return held, canvas_id
+
+    def test_a_stale_list_snapshot_cannot_commit_after_a_newer_read(self) -> None:
+        held, _canvas_id = self._start_two_list_reads_around_a_held_save()
+        alpha = self.projects["Alpha"]
+        self.assertEqual(self._server_current(), alpha)
+
+        # L1 的保存成功；它的旧总览仍点名 Beta，不能覆盖 L2 已读回的 Alpha。
+        held[0][0].fulfill(response=held[0][1])
+        self._settle()
+        expect(self.page.locator("#workspace-title")).to_have_text("Alpha")
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        expect(self.page.locator("#canvas-panel")).to_be_visible()
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("已保存")
+        self.assertFalse(self._leave_page_is_blocked())
+        self.assertEqual(self._server_current(), alpha)
+
+    def test_a_stale_list_snapshot_cannot_block_after_a_newer_read(self) -> None:
+        held, _canvas_id = self._start_two_list_reads_around_a_held_save()
+        alpha = self.projects["Alpha"]
+        self.assertEqual(self._server_current(), alpha)
+
+        # L1 的保存失败是真实的本地失败；但它的旧总览不能把本页阻塞到
+        # Beta，L2 已读回 Alpha 且本页与它一致。
+        held[0][0].fulfill(
+            status=500,
+            json={"error": {"message": "boom", "code": "internal"}},
+        )
+        self._settle()
+        expect(self.page.locator("#workspace-title")).to_have_text("Alpha")
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        expect(self.page.locator("#canvas-panel")).to_be_visible()
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存失败")
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        self.assertTrue(self._leave_page_is_blocked())
+        self.assertEqual(self._server_current(), alpha)
+
+    # -- 复审回归：丢弃确认、载入窗口与跨项目残影 ---------------------------
+
+    def test_a_confirmed_discard_cannot_be_sent_by_a_later_save_during_the_open(
+        self,
+    ) -> None:
+        alpha = self._register("Alpha")
+        self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        canvas_id = self._create_canvas("Alpha board")
+
+        # 只拒绝含 board-resize 的批次：草稿仍真实可重试，但画板上的节点
+        # 保持在当前视图里，后续编辑才有对象可点。
+        def refuse_the_confirmed_batch(route) -> None:
+            if "board-resize" in (route.request.post_data or ""):
+                route.fulfill(
+                    status=500,
+                    json={"error": {"message": "boom", "code": "internal"}},
+                )
+            else:
+                route.continue_()
+
+        self.page.route(self.COMMANDS, refuse_the_confirmed_batch)
+        expect(self.page.locator("#board-width")).to_have_value("1200")
+        self.page.fill("#board-width", "1300")
+        self.page.click("#board-resize")
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+
+        held = self._hold_open_replies()
+        self._row("Beta").locator(".open-button").click()
+        expect(self.page.locator("#dpb-dialog")).to_contain_text("丢弃")
+        self.page.locator("#dpb-dialog .dialog-ok").click()
+        self._wait_for(lambda: held, "the held Beta open")
+        before = len(self.command_requests)
+
+        # 确认后的新编辑会触发真实保存；被确认丢弃的 board-resize 不能搭车。
+        self.page.unroute(self.COMMANDS)
+        self.page.locator(".canvas-node").first.click()
+        self.page.fill("#prop-x", "68")
+        self.page.dispatch_event("#prop-x", "change")
+        self._wait_for(
+            lambda: len(self.command_requests) > before, "the post-confirm save"
+        )
+        bodies = [
+            request.post_data or "" for request in self.command_requests[before:]
+        ]
+        self.assertTrue(any("node-move" in body for body in bodies), bodies)
+        self.assertFalse(any("board-resize" in body for body in bodies), bodies)
+
+        held[0][0].fulfill(response=held[0][1])
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        document = self._canvas_document(alpha, canvas_id)
+        self.assertEqual(document["boards"][0]["width"], 1200)
+        self.assertEqual(document["boards"][0]["nodes"][0]["layout"]["x"], 68)
+
+    def test_a_canvas_switch_saves_edits_made_while_the_target_loads(self) -> None:
+        alpha = self._register("Alpha")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        first = self._create_canvas("W 画布")
+        second = self._create_second_canvas(first, "Y 画布")
+        first_board = self._canvas_document(alpha, first)["boards"][0]["id"]
+        second_board = self._canvas_document(alpha, second)["boards"][0]["id"]
+        self.page.select_option("#canvas-select", first)
+        expect(self.page.locator("#canvas-board")).to_have_value(first_board)
+
+        held: list = []
+        self.page.route(
+            f"**/api/v1/projects/{alpha}/canvases/{second}",
+            lambda route: held.append(route),
+        )
+        self.page.select_option("#canvas-select", second)
+        self._wait_for(lambda: held, "the held target detail")
+
+        # 目标载入期间旧画布仍可编辑；这条编辑属于旧画布，必须先保存。
+        self.page.locator(".canvas-node").first.click()
+        self.page.fill("#prop-x", "68")
+        self.page.dispatch_event("#prop-x", "change")
+        held[0].continue_()
+
+        expect(self.page.locator("#canvas-board")).to_have_value(second_board)
+        self._wait_for(
+            lambda: any(
+                request.url.endswith(f"/canvases/{first}/commands")
+                for request in self.command_requests
+            ),
+            "the source canvas save",
+        )
+        self._wait_for(
+            lambda: self._canvas_document(alpha, first)["boards"][0]["nodes"][0][
+                "layout"
+            ]["x"]
+            == 68,
+            "the source edit saved",
+        )
+
+    def test_a_canvas_switch_keeps_the_source_when_a_load_window_edit_cannot_save(
+        self,
+    ) -> None:
+        alpha = self._register("Alpha")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        first = self._create_canvas("W 画布")
+        second = self._create_second_canvas(first, "Y 画布")
+        first_board = self._canvas_document(alpha, first)["boards"][0]["id"]
+        self.page.select_option("#canvas-select", first)
+        expect(self.page.locator("#canvas-board")).to_have_value(first_board)
+
+        held: list = []
+        self.page.route(
+            f"**/api/v1/projects/{alpha}/canvases/{second}",
+            lambda route: held.append(route),
+        )
+        self.page.select_option("#canvas-select", second)
+        self._wait_for(lambda: held, "the held target detail")
+        self._refuse_canvas_commands()
+        self.page.locator(".canvas-node").first.click()
+        self.page.fill("#prop-x", "68")
+        self.page.dispatch_event("#prop-x", "change")
+        held[0].continue_()
+
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存失败")
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        expect(self.page.locator("#canvas-select")).to_have_value(first)
+        expect(self.page.locator("#canvas-board")).to_have_value(first_board)
+        expect(self.page.locator("#live")).to_contain_text("已保留在原画布")
+        document = self._canvas_document(alpha, first)
+        self.assertEqual(document["boards"][0]["nodes"][0]["layout"]["x"], 48)
+
+    def test_a_project_switch_clears_the_previous_canvas_context_surface(self) -> None:
+        self._register("Alpha")
+        self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        self._create_canvas("Alpha board")
+        self.page.locator(".canvas-node").first.click()
+        self.page.fill("#context-files", "notes.md")
+        self.page.route(
+            "**/actions/canvases/*/contexts",
+            lambda route: route.fulfill(
+                status=500,
+                json={"error": {"message": "boom", "code": "internal"}},
+            ),
+        )
+        self.page.click("#context-build")
+        expect(self.page.locator("#context-error")).to_be_visible()
+
+        self._open_capability("Beta", "canvas")
+        expect(self.page.locator("#context-files")).to_have_value("")
+        expect(self.page.locator("#context-error")).to_be_hidden()
+
+    def test_a_project_switch_does_not_show_the_previous_proposal_list_while_loading(
+        self,
+    ) -> None:
+        alpha = self._register("Alpha")
+        file = self.directories["Alpha"] / "index.html"
+        file.write_text("<h1>hello</h1>\n", encoding="utf-8")
+        proposal = self.h.create_proposal(
+            alpha,
+            [
+                {
+                    "path": "index.html",
+                    "operation": "update",
+                    "content": "<h1>changed</h1>\n",
+                    "baseHash": "sha256:"
+                    + hashlib.sha256(file.read_bytes()).hexdigest(),
+                }
+            ],
+        )
+        assert proposal.status == 200, proposal.text
+        beta = self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "proposals")
+        expect(self.page.locator(".proposal-item")).to_have_count(1)
+
+        held: list = []
+        self.page.route(
+            f"**/api/v1/projects/{beta}/proposals",
+            lambda route: held.append(route),
+        )
+        self._open_capability("Beta", "proposals")
+        expect(self.page.locator(".proposal-item")).to_have_count(0)
+        held[0].continue_()
+        self._settle()
+        expect(self.page.locator(".proposal-item")).to_have_count(0)
+        expect(self.page.locator("#proposals-empty")).to_be_visible()
+
+    def test_a_project_switch_does_not_show_the_previous_lifecycle_list_while_loading(
+        self,
+    ) -> None:
+        self._register("Alpha")
+        self._import("Alpha", "first.md", "# First\n")
+        beta = self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "life")
+        expect(self.page.locator("#life-list button")).to_have_count(1)
+
+        held: list = []
+        self.page.route(
+            f"**/api/v1/projects/{beta}/lifecycle*",
+            lambda route: held.append(route),
+        )
+        self._open_capability("Beta", "life")
+        expect(self.page.locator("#life-list button")).to_have_count(0)
+        held[0].continue_()
+        self._settle()
+        expect(self.page.locator("#life-list button")).to_have_count(0)
+
+    def _publish_owner_projection(self, name: str, run_id: str = "run-1") -> None:
+        path = self.directories[name] / ".design-playbook" / "runs" / run_id
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "projection.json").write_text(
+            json.dumps(
+                {
+                    "version": "owner-projection/v1",
+                    "runId": run_id,
+                    "owner": "run-console",
+                    "runner": "design-playbook run-console",
+                    "generatedAt": "2026-11-30T12:00:00Z",
+                    "criteria": [
+                        {
+                            "criterionId": "c-1",
+                            "role": "owner-verified",
+                            "verdict": "fail",
+                            "sourceHash": "sha256:" + "1" * 64,
+                            "evidenceHashes": ["sha256:" + "a" * 64],
+                        }
+                    ],
+                    "evidence": [
+                        {
+                            "evidenceId": "e-1",
+                            "kind": "screenshot",
+                            "hash": "sha256:" + "a" * 64,
+                            "criterionId": "c-1",
+                        }
+                    ],
+                    "findings": [
+                        {
+                            "findingId": "f-1",
+                            "severity": "blocker",
+                            "summary": "主操作不可键盘到达",
+                            "sourceHash": "sha256:" + "2" * 64,
+                            "pointBack": {
+                                "kind": "source",
+                                "path": "index.html",
+                                "repairOwner": "craft-guard",
+                            },
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    def test_a_project_switch_does_not_show_the_previous_owner_facts_while_loading(
+        self,
+    ) -> None:
+        self._register("Alpha")
+        self._publish_owner_projection("Alpha")
+        beta = self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "owner")
+        expect(self.page.locator("#owner-criteria")).to_contain_text("c-1")
+
+        held: list = []
+        self.page.route(
+            f"**/api/v1/projects/{beta}/runs",
+            lambda route: held.append(route),
+        )
+        self._open_capability("Beta", "owner")
+        expect(self.page.locator("#owner-run option")).to_have_count(0)
+        expect(self.page.locator("#owner-criteria")).to_have_text("")
+        held[0].continue_()
+        self._settle()
+        expect(self.page.locator("#owner-criteria")).to_have_text("")
+
+    def test_an_open_that_converges_to_another_project_announces_the_result(
+        self,
+    ) -> None:
+        alpha = self._register("Alpha")
+        beta = self._register("Beta")
+        self._open_page()
+        held: list = []
+        self.page.route(
+            f"**/api/v1/projects/{beta}/actions/open",
+            lambda route: held.append((route, route.fetch())),
+        )
+        row_action(self._row("Beta"), "canvas").click()
+        self._wait_for(lambda: held, "the held Beta open")
+
+        opened = self.h.action(alpha, "open", expected_counter=0)
+        assert opened.status == 200, opened.text
+        overview = self.h.projects()
+        body = {
+            "result": {
+                "projects": overview["projects"],
+                "currentProjectId": overview["currentProjectId"],
+                "removedProjects": overview["removedProjects"],
+            },
+            "counter": 0,
+            "replayed": False,
+        }
+        seen = self._watch_responses(f"/projects/{beta}/actions/open")
+        held[0][0].fulfill(status=200, json=body)
+        self._settle_response(seen, "the open reply converging to Alpha")
+
+        expect(self.page.locator("#workspace-title")).to_have_text("Alpha")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        expect(self.page.locator("#live")).to_contain_text(
+            "服务端当前项目已变为 Alpha"
+        )
+        expect(self.page.locator("#live")).to_contain_text("未打开 Beta")
+        self.assertEqual(self._server_current(), alpha)
+
+    def test_a_same_project_work_reopen_hides_the_closed_detail(self) -> None:
+        alpha = self._register("Alpha")
+        title = "Alpha 任务详情"
+        self._create_work_request("Alpha", title)
+        self._open_page()
+        self._open_capability("Alpha", "work")
+        self.page.locator("#work-list button").first.click()
+        detail = self.page.locator("#work-detail")
+        expect(detail).to_be_visible()
+        expect(self.page.locator("#work-detail-heading")).to_have_text(title)
+
+        self.page.click("#work-close")
+        expect(self.page.locator("#work-panel")).to_be_hidden()
+        seen = self._watch_responses(f"/projects/{alpha}/requests")
+        self._open_capability("Alpha", "work")
+        self._settle_response(seen, "重新打开后的任务列表")
+        expect(self.page.locator("#work-list button")).to_have_count(1)
+        expect(detail).to_be_hidden()
+
+        self.page.locator("#work-list button").first.click()
+        expect(detail).to_be_visible()
+        expect(self.page.locator("#work-detail-heading")).to_have_text(title)
+
+    def test_a_failed_canvas_reopen_does_not_show_the_closed_context(self) -> None:
+        alpha = self._register("Alpha")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        self._create_canvas("Alpha board")
+        self.page.locator(".canvas-node").first.click()
+        self.page.click("#context-build")
+        expect(self.page.locator("#context-state")).to_contain_text("草稿")
+        self.page.click("#context-confirm")
+        expect(self.page.locator("#context-state")).to_contain_text("已确认")
+        expect(self.page.locator("#context-content li")).not_to_have_count(0)
+
+        self.page.click("#canvas-close")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        self.page.route(
+            f"**/api/v1/projects/{alpha}/canvases",
+            lambda route: route.fulfill(
+                status=500,
+                json={"error": {"message": "boom", "code": "internal"}},
+            ),
+        )
+        self._open_capability("Alpha", "canvas")
+        expect(self.page.locator("#canvas-error")).to_contain_text("boom")
+        expect(self.page.locator("#context-state")).to_have_text(
+            "还没有上下文选择。"
+        )
+        expect(self.page.locator("#context-content li")).to_have_count(0)
+        expect(self.page.locator("#context-exclusions li")).to_have_count(0)
+        expect(self.page.locator("#context-stale")).to_be_hidden()
+
+    def test_a_closed_canvas_keeps_confirmed_context_for_same_project_work(
+        self,
+    ) -> None:
+        alpha = self._register("Alpha")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        self._create_canvas("Alpha board")
+        self.page.locator(".canvas-node").first.click()
+        self.page.click("#context-build")
+        expect(self.page.locator("#context-state")).to_contain_text("草稿")
+        self.page.click("#context-confirm")
+        context = self.page.locator("#context-state")
+        expect(context).to_contain_text("已确认")
+        selection_id = re.search(r"选择 (\S+)", context.inner_text()).group(1)
+        self.page.click("#canvas-close")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+
+        self._open_capability("Alpha", "work")
+        expect(self.page.locator("#work-context-note")).to_contain_text(selection_id)
+        expect(self.page.locator("#work-context-note")).to_contain_text("已确认")
+        self.page.fill("#work-title", "使用已确认的 Alpha 范围")
+        self.page.fill("#work-goal", "关闭画布后仍可在同项目创建任务")
+        with self.page.expect_request(
+            lambda request: request.method == "POST"
+            and request.url.endswith(f"/projects/{alpha}/actions/requests")
+        ) as sent:
+            self.page.click("#work-create")
+        self.assertEqual(sent.value.post_data_json["contextSelectionId"], selection_id)
+        expect(self.page.locator("#work-detail")).to_be_visible()
+        expect(self.page.locator("#work-detail-state")).to_contain_text("等待确认发送范围")
+        expect(self.page.locator("#work-detail-context")).to_contain_text(selection_id)
+        expect(self.page.locator("#work-error")).to_be_hidden()
 
 
 if __name__ == "__main__":  # pragma: no cover - manual run
