@@ -18,7 +18,7 @@ import time
 import unittest
 from pathlib import Path
 
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import Route, expect, sync_playwright
 
 from tests.harness import WorkbenchHarness, http_request, launch_browser
 
@@ -4050,6 +4050,327 @@ class WorkspaceNavigationOwnershipTest(unittest.TestCase):
         assert stored.status == 200, stored.text
         self.assertEqual(len(stored.json["document"]["boards"]), 2)
         self.assertEqual(self._server_current(), beta)
+
+    # -- R2-N1：普通重试先重读服务端项目事实 ------------------------------
+
+    def _retry_draft(self) -> tuple[str, str]:
+        alpha = self._register("Alpha")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        canvas_id = self._create_canvas("Alpha board")
+        self._make_a_dirty_draft()
+        return alpha, canvas_id
+
+    def _change_alpha_grants(self, scopes: list[str]) -> None:
+        alpha = self.projects["Alpha"]
+        target = self.h.project_target(alpha)
+        changed = self.h.grant(alpha, scopes, expected_counter=target["counter"])
+        self.assertEqual(changed.status, 200, changed.text)
+
+    def _blocked_readonly_retry_draft(self) -> tuple[str, str, str]:
+        alpha, canvas_id = self._retry_draft()
+        beta = self._register("Beta")
+        self._change_alpha_grants(["read"])
+        opened = self.h.action(beta, "open", expected_counter=0)
+        self.assertEqual(opened.status, 200, opened.text)
+        self._refresh_and_wait()
+        expect(self.page.locator("#list-error")).to_contain_text("不可写")
+        expect(self.page.locator("#workspace-title")).to_have_text("Alpha")
+        expect(self.page.locator("#workspace-grants")).to_have_text("授权 只读")
+        self.command_requests.clear()
+        self.page.unroute(self.COMMANDS)
+        return alpha, beta, canvas_id
+
+    def _hold_retry_project_read(self) -> list:
+        held: list = []
+
+        def hold_first(route: Route) -> None:
+            if not held:
+                held.append((route, route.fetch()))
+            else:
+                route.continue_()
+
+        self.page.route("**/api/v1/projects", hold_first)
+        self.page.click("#canvas-retry")
+        self._wait_for(lambda: held, "ordinary retry's project-list GET")
+        return held
+
+    def test_ordinary_retry_recovers_write_and_converges_without_opening_alpha(
+        self,
+    ) -> None:
+        alpha, beta, canvas_id = self._blocked_readonly_retry_draft()
+        self._change_alpha_grants(["read", "write"])
+        opens: list = []
+        self.page.on(
+            "request",
+            lambda request: opens.append(request.url)
+            if request.method == "POST" and request.url.endswith("/actions/open")
+            else None,
+        )
+
+        self.page.click("#canvas-retry")
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        self.assertEqual(len(self._canvas_document(alpha, canvas_id)["boards"]), 2)
+        self.assertEqual(self._server_current(), beta)
+        self.assertEqual(opens, [])
+        self.assertEqual(len(self.command_requests), 1)
+        self.assertIn(f"/projects/{alpha}/", self.command_requests[0].url)
+        self.assertFalse(self._leave_page_is_blocked())
+
+    def test_retry_keeps_same_canvas_edits_during_project_read(self) -> None:
+        alpha, beta, canvas_id = self._blocked_readonly_retry_draft()
+        self._change_alpha_grants(["read", "write"])
+        held = self._hold_retry_project_read()
+
+        # 同一画布上的新增编辑不改变 retry 的目标，仍应在恢复写权限后收敛。
+        self.page.click("#canvas-board-add")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("项目当前不可写")
+        seen = self._watch_responses("/api/v1/projects")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "retry's delayed project-read success")
+
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        self.assertEqual(len(self._canvas_document(alpha, canvas_id)["boards"]), 3)
+        self.assertEqual(self._server_current(), beta)
+        self.assertEqual(len(self.command_requests), 1)
+        self.assertFalse(self._leave_page_is_blocked())
+
+    def test_ordinary_retry_reads_still_readonly_facts_without_sending_commands(
+        self,
+    ) -> None:
+        alpha, beta, canvas_id = self._blocked_readonly_retry_draft()
+        list_reads: list = []
+        self.page.on(
+            "request",
+            lambda request: list_reads.append(request)
+            if request.method == "GET" and request.url == self.origin + "/api/v1/projects"
+            else None,
+        )
+        self.page.click("#canvas-retry")
+        self._wait_for(lambda: list_reads, "ordinary retry's project-list request")
+        response = list_reads[0].response()
+        self.assertEqual(response.status, 200)
+        response.finished()
+        self._settle()
+        self.assertEqual(len(list_reads), 1)
+
+        self.assertEqual(self.command_requests, [])
+        expect(self.page.locator("#workspace-title")).to_have_text("Alpha")
+        expect(self.page.locator("#canvas-panel")).to_be_visible()
+        expect(self.page.locator("#list-error")).to_contain_text("不可写")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("项目当前不可写，编辑保留在内存中。")
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        self.assertTrue(self._leave_page_is_blocked())
+        self.assertEqual(len(self._canvas_document(alpha, canvas_id)["boards"]), 1)
+        self.assertEqual(self._server_current(), beta)
+
+    def test_ordinary_retry_cannot_save_using_old_write_facts_after_a_failed_get(
+        self,
+    ) -> None:
+        alpha, canvas_id = self._retry_draft()
+        expect(self.page.locator("#workspace-grants")).to_have_text("授权 只读、写入")
+        self.page.unroute(self.COMMANDS)
+        self.command_requests.clear()
+        self.page.route(
+            "**/api/v1/projects",
+            lambda route: route.fulfill(
+                status=500,
+                json={"error": {"code": "internal", "message": "retry-list-unavailable"}},
+            ),
+        )
+
+        seen = self._watch_responses("/api/v1/projects")
+        self.page.click("#canvas-retry")
+        self._settle_response(seen, "retry's project read or canvas save")
+        self.assertEqual(self.command_requests, [])
+        expect(self.page.locator("#list-error")).to_contain_text("读取项目列表失败")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存失败")
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        self.assertTrue(self._leave_page_is_blocked())
+        self.assertEqual(len(self._canvas_document(alpha, canvas_id)["boards"]), 1)
+
+    def test_ordinary_retry_does_not_dispatch_a_failed_batch_twice(self) -> None:
+        alpha, canvas_id = self._retry_draft()
+        beta = self._register("Beta")
+        opened = self.h.action(beta, "open", expected_counter=0)
+        self.assertEqual(opened.status, 200, opened.text)
+        expect(self.page.locator("#workspace-title")).to_have_text("Alpha")
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        self.command_requests.clear()
+        seen = self._watch_responses("/commands")
+
+        self.page.click("#canvas-retry")
+        self._settle_response(seen, "ordinary retry's failed commands response")
+        expect(self.page.locator("#list-error")).to_contain_text("未收敛")
+        self._settle()
+
+        self.assertEqual(len(self.command_requests), 1)
+        self.assertTrue(self._leave_page_is_blocked())
+        self.assertEqual(len(self._canvas_document(alpha, canvas_id)["boards"]), 1)
+        self.assertEqual(self._server_current(), beta)
+
+    def test_ordinary_retry_old_get_failure_cannot_replace_newer_success(
+        self,
+    ) -> None:
+        alpha, canvas_id = self._retry_draft()
+        held = self._hold_retry_project_read()
+        self._refresh_and_wait()
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        self.command_requests.clear()
+        seen = self._watch_responses("/api/v1/projects")
+
+        held[0][0].fulfill(
+            status=500,
+            json={"error": {"code": "internal", "message": "old-retry-list-failure"}},
+        )
+        self._settle_response(seen, "ordinary retry's delayed project-read failure")
+
+        expect(self.page.locator("#list-error")).to_be_hidden()
+        self.assertEqual(self.command_requests, [])
+        self.assertTrue(self._leave_page_is_blocked())
+        self.assertEqual(len(self._canvas_document(alpha, canvas_id)["boards"]), 1)
+
+    def test_ordinary_retry_cannot_use_a_get_superseded_by_a_failed_refresh(
+        self,
+    ) -> None:
+        alpha, canvas_id = self._retry_draft()
+        held = self._hold_retry_project_read()
+        self.page.route(
+            "**/api/v1/projects",
+            lambda route: route.fulfill(
+                status=500,
+                json={"error": {"code": "internal", "message": "newer-list-unavailable"}},
+            ),
+        )
+        self.page.click("#refresh-button")
+        expect(self.page.locator("#list-error")).to_contain_text("读取项目列表失败")
+        self.page.unroute(self.COMMANDS)
+        self.command_requests.clear()
+        seen = self._watch_responses("/api/v1/projects")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "superseded retry project-list response")
+
+        self.assertEqual(self.command_requests, [])
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        self.assertTrue(self._leave_page_is_blocked())
+        self.assertEqual(len(self._canvas_document(alpha, canvas_id)["boards"]), 1)
+
+    def test_ordinary_retry_cannot_save_a_reopened_canvas_draft(self) -> None:
+        alpha, canvas_id = self._retry_draft()
+        held = self._hold_retry_project_read()
+        self.page.click("#canvas-close")
+        answer_dialog(self.page)
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        self.assertFalse(self._leave_page_is_blocked())
+        self._open_capability("Alpha", "canvas")
+        expect(self.page.locator("#canvas-select")).to_have_value(canvas_id)
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("已保存")
+        self._make_a_dirty_draft()
+        self.command_requests.clear()
+        self.page.unroute(self.COMMANDS)
+        seen = self._watch_responses("/api/v1/projects")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "retry response after closing and reopening")
+
+        self.assertEqual(self.command_requests, [])
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        self.assertTrue(self._leave_page_is_blocked())
+        self.assertEqual(len(self._canvas_document(alpha, canvas_id)["boards"]), 1)
+
+    def test_ordinary_retry_cannot_save_the_canvas_selected_after_discard(
+        self,
+    ) -> None:
+        alpha = self._register("Alpha")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        first = self._create_canvas("X board")
+        second = self._create_second_canvas(first)
+        seen_first = self._watch_responses(f"/canvases/{first}")
+        self.page.select_option("#canvas-select", first)
+        self._settle_response(seen_first, "the first canvas")
+        self._make_a_dirty_draft()
+        held = self._hold_retry_project_read()
+
+        self.page.select_option("#canvas-select", second)
+        answer_dialog(self.page)
+        expect(self.page.locator("#canvas-select")).to_have_value(second)
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("已保存")
+        self._make_a_dirty_draft()
+        self.page.unroute(self.COMMANDS)
+        self.command_requests.clear()
+        seen = self._watch_responses("/api/v1/projects")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "retry response after discarding the first canvas draft")
+
+        self.assertEqual(self.command_requests, [])
+        expect(self.page.locator("#canvas-select")).to_have_value(second)
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        self.assertTrue(self._leave_page_is_blocked())
+        self.assertEqual(len(self._canvas_document(alpha, first)["boards"]), 1)
+        self.assertEqual(len(self._canvas_document(alpha, second)["boards"]), 1)
+
+    def test_ordinary_retry_does_not_save_edits_to_a_new_canvas_during_navigation(
+        self,
+    ) -> None:
+        alpha = self._register("Alpha")
+        beta = self._register("Beta")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        first = self._create_canvas("X board")
+        second = self._create_second_canvas(first)
+        second_board_id = self._canvas_document(alpha, second)["boards"][0]["id"]
+        seen_first = self._watch_responses(f"/canvases/{first}")
+        self.page.select_option("#canvas-select", first)
+        self._settle_response(seen_first, "the first canvas")
+        self._make_a_dirty_draft()
+        moved = self.h.action(beta, "open", expected_counter=0)
+        self.assertEqual(moved.status, 200, moved.text)
+        self.page.unroute(self.COMMANDS)
+        held = self._hold_retry_project_read()
+
+        self.page.select_option("#canvas-select", second)
+        expect(self.page.locator("#canvas-select")).to_have_value(second)
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("已保存")
+        expect(self.page.locator("#canvas-board")).to_have_value(second_board_id)
+        self._make_a_dirty_draft()
+        self.page.unroute(self.COMMANDS)
+        self.command_requests.clear()
+        seen = self._watch_responses("/api/v1/projects")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "retry response while the next canvas is dirty")
+
+        self.assertEqual(self.command_requests, [])
+        expect(self.page.locator("#canvas-panel")).to_be_visible()
+        expect(self.page.locator("#canvas-select")).to_have_value(second)
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        self.assertEqual(self._server_current(), beta)
+        self.assertEqual(len(self._canvas_document(alpha, first)["boards"]), 2)
+        self.assertEqual(len(self._canvas_document(alpha, second)["boards"]), 1)
+
+    def test_ordinary_retry_cannot_write_after_session_failure_during_its_get(
+        self,
+    ) -> None:
+        self._retry_draft()
+        held = self._hold_retry_project_read()
+        self.h.runtime.session.close()
+        self.page.click("#refresh-button")
+        expect(self.page.locator("#session-error")).to_be_visible()
+        expect(self.page.locator("#session-error")).to_be_focused()
+        self.page.unroute(self.COMMANDS)
+        self.command_requests.clear()
+        seen = self._watch_responses("/api/v1/projects")
+        held[0][0].fulfill(response=held[0][1])
+        self._settle_response(seen, "retry response after session failure")
+
+        self.assertEqual(self.command_requests, [])
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        expect(self.page.locator("#session-error")).to_be_focused()
+        self.assertTrue(self._leave_page_is_blocked())
 
     # -- A3：不可写或被移除的源项目 --------------------------------------
 

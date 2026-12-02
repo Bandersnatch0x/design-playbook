@@ -1263,21 +1263,28 @@ let navigationEpoch = 0;
 // 重新说话，而不是让旧快照把当前项目回退。
 let projectOpenSeq = 0;
 
-async function loadProjects() {
+async function loadProjects({ isCurrent = null, saveDraft = true } = {}) {
   const seq = (projectsLoadSeq += 1);
   const navigationAtStart = navigationEpoch;
   try {
     const payload = await api(ROUTES.PROJECTS);
-    if (seq !== projectsLoadSeq) return;
-    if (navigationAtStart !== navigationEpoch) return;
-    if (state.sessionFailed) return;
-    await applyProjectOverview(payload, { readToken: seq });
+    if (seq !== projectsLoadSeq) return false;
+    if (navigationAtStart !== navigationEpoch) return false;
+    if (state.sessionFailed) return false;
+    if (isCurrent && !isCurrent()) return false;
+    await applyProjectOverview(payload, { readToken: seq, saveDraft });
     projectsLoaded = true;
+    // 读取被接纳不等于导航已收敛：未保存草稿仍可以阻塞导航。
+    return seq === projectsLoadSeq && !state.sessionFailed;
   } catch (error) {
-    if (handleSessionFailure(error, { global: true })) return;
-    if (state.sessionFailed) return;
+    if (handleSessionFailure(error, { global: true })) return false;
+    if (state.sessionFailed) return false;
+    if (seq !== projectsLoadSeq) return false;
+    if (navigationAtStart !== navigationEpoch) return false;
+    if (isCurrent && !isCurrent()) return false;
     elements.listError.hidden = false;
     elements.listError.textContent = describeFailure(error, "读取项目列表");
+    return false;
   }
 }
 
@@ -1771,7 +1778,10 @@ function showNavigationBlocked(serverProjectId) {
 // R1/R2：列表读取与显式打开都经过这个过渡。有草稿时先尝试可写的原项目；
 // 失败就把本地项目、面板和草稿留在原位，并说明两边尚未收敛。它从不把旧项目
 // 写回服务端，也不会在重复读取时反复询问——重试和丢弃由既有入口决定。
-async function applyProjectOverview(payload, { refresh = false, readToken = null } = {}) {
+async function applyProjectOverview(
+  payload,
+  { refresh = false, readToken = null, saveDraft = true } = {}
+) {
   if (state.sessionFailed) return false;
   const navigationAtEntry = navigationEpoch;
   const serverCurrent = payload.currentProjectId || null;
@@ -1784,8 +1794,9 @@ async function applyProjectOverview(payload, { refresh = false, readToken = null
     elements.listError.hidden = true;
   } else if (!(state.canvasProject && canvasHasUnsavedEdits())) {
     converged = commitProjectNavigation(serverCurrent);
-  } else if (state.navigationBlocked) {
+  } else if (state.navigationBlocked || !saveDraft) {
     converged = false;
+    state.navigationBlocked = true;
     showNavigationBlocked(serverCurrent);
   } else if (!canvasProjectWritable()) {
     converged = false;
@@ -5204,10 +5215,22 @@ elements.canvasDelete.addEventListener("click", deleteSelection);
 elements.canvasSnapshot.addEventListener("click", showCanvasSnapshot);
 elements.canvasRetry.addEventListener("click", async () => {
   if (!sessionUsable()) return;
+  const project = state.canvasProject;
+  const canvas = state.canvas;
+  const draftEpoch = state.canvasDraftEpoch;
+  const epoch = panelEpoch(elements.canvasPanel);
+  const retryIsCurrent = () =>
+    sessionUsable() &&
+    canvasTargetIsCurrent(project, canvas) &&
+    draftEpoch === state.canvasDraftEpoch &&
+    epoch === panelEpoch(elements.canvasPanel);
+  if (!(await loadProjects({ isCurrent: retryIsCurrent, saveDraft: false })) || !retryIsCurrent()) return;
   await flushCanvasQueue();
   // 重试是“保存草稿”的既有入口；它确认后，此前被迫阻塞的列表事实通过
   // 同一个 owner 重新收敛。
-  if (state.navigationBlocked && !canvasHasUnsavedEdits()) loadProjects();
+  if (retryIsCurrent() && state.navigationBlocked && !canvasHasUnsavedEdits()) {
+    loadProjects();
+  }
 });
 elements.canvasFork.addEventListener("click", forkCanvas);
 elements.boardResize.addEventListener("click", resizeBoard);
