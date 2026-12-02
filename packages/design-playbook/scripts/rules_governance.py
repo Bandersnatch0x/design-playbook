@@ -76,6 +76,15 @@ CRITERIA_KEYS = (
     "authority", "risk", "reproducible", "fp_cost", "fix_path", "validation",
 )
 ADVISORY_PANEL_KEYS = frozenset({"authority", "risk", "fp_cost"})
+# rules-prototype 5.2-addendum (2026-12-02): machine-enforced promotion
+# additionally requires a counterfactual perturbation pair and a stability
+# matrix. Both live in ``criteria`` as strings with fixed key:value fields;
+# the six criteria above are unchanged.
+ADMISSION_KEYS = ("perturbation", "stability")
+PERTURBATION_FIELDS = ("pair", "property", "direction", "evidence", "result")
+STABILITY_FIELDS = (
+    "repeats", "contexts", "verdicts", "disagreements", "evidence",
+)
 
 ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 RULE_ID_PATTERN = re.compile(r"^[A-Z][A-Z0-9]*-[0-9]{2}$")
@@ -114,6 +123,102 @@ def _require(errors: list[str], event: dict, key: str) -> object:
         errors.append(f"{event.get('id', '<no id>')}: {event.get('event', '?')} "
                       f"requires a non-empty {key}")
     return value
+
+
+def _field_value(text: str, name: str) -> str | None:
+    """Read one ``name: value`` segment from a semicolon-separated field."""
+    match = re.search(
+        rf"(?:^|[;；]\s*){re.escape(name)}\s*:\s*([^;；]+)", text)
+    return match.group(1).strip() if match else None
+
+
+def _admission_errors(label: str, criteria: dict) -> list[str]:
+    """Validate the 5.2-addendum admission records on a promotion.
+
+    Both keys are required for ``machine-enforced``; the six criteria keep
+    their existing meaning and are validated separately.
+    """
+    errors: list[str] = []
+    missing = [
+        key for key in ADMISSION_KEYS
+        if not str(criteria.get(key, "")).strip()
+    ]
+    if missing:
+        errors.append(
+            f"{label}: machine-enforced promotion requires the admission "
+            f"records, missing {missing}")
+        return errors
+
+    perturbation = str(criteria["perturbation"])
+    fields = {
+        name: _field_value(perturbation, name)
+        for name in PERTURBATION_FIELDS
+    }
+    missing_fields = [name for name, value in fields.items() if not value]
+    if missing_fields:
+        errors.append(
+            f"{label}: perturbation requires fields {missing_fields}")
+    else:
+        if "->" not in (fields["pair"] or ""):
+            errors.append(
+                f"{label}: perturbation.pair must be "
+                "'<baseline fixture> -> <mutated fixture>'")
+        if "->" not in (fields["direction"] or ""):
+            errors.append(
+                f"{label}: perturbation.direction must be "
+                "'<baseline verdict> -> <expected verdict>'")
+        if (fields["result"] or "").strip().lower() != "confirmed":
+            errors.append(
+                f"{label}: perturbation.result must be 'confirmed', "
+                f"got {fields['result']!r}")
+        if "/" not in (fields["evidence"] or ""):
+            errors.append(
+                f"{label}: perturbation.evidence must name run/artifact "
+                "paths")
+
+    stability = str(criteria["stability"])
+    fields = {
+        name: _field_value(stability, name)
+        for name in STABILITY_FIELDS
+    }
+    missing_fields = [name for name, value in fields.items() if not value]
+    if missing_fields:
+        errors.append(
+            f"{label}: stability requires fields {missing_fields}")
+        return errors
+
+    repeats = fields["repeats"] or ""
+    if not re.fullmatch(r"\d+", repeats) or int(repeats) < 3:
+        errors.append(
+            f"{label}: stability.repeats must be an integer >= 3, "
+            f"got {repeats!r}")
+    contexts = [
+        part for part in re.split(r"[,，]", fields["contexts"] or "")
+        if part.strip()
+    ]
+    if len(contexts) < 2:
+        errors.append(
+            f"{label}: stability.contexts must name at least 2 contexts")
+    verdicts = [
+        part for part in re.split(r"[,，]", fields["verdicts"] or "")
+        if part.strip()
+    ]
+    if len(verdicts) < 3:
+        errors.append(
+            f"{label}: stability.verdicts must list at least 3 verdicts")
+    disagreements = fields["disagreements"] or ""
+    if not re.fullmatch(r"\d+", disagreements):
+        errors.append(
+            f"{label}: stability.disagreements must be an integer, "
+            f"got {disagreements!r}")
+    elif int(disagreements) != 0:
+        errors.append(
+            f"{label}: stability.disagreements must be 0 for promotion, "
+            f"got {disagreements}")
+    if "/" not in (fields["evidence"] or ""):
+        errors.append(
+            f"{label}: stability.evidence must name run/artifact paths")
+    return errors
 
 
 def validate_governance_events(events: list[dict]) -> list[str]:
@@ -225,6 +330,7 @@ def validate_governance_events(events: list[dict]) -> list[str]:
                             errors.append(
                                 f"{label}: machine-enforced promotion requires "
                                 f"all six criteria records, missing {missing}")
+                        errors.extend(_admission_errors(label, criteria))
                     elif target_status == "advisory":
                         missing = [
                             key for key in sorted(ADVISORY_PANEL_KEYS)
