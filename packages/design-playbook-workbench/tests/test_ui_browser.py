@@ -817,7 +817,34 @@ class DesignSystemJourneyTest(unittest.TestCase):
         self._open_design_system()
         self._edit(self.TOKENS)
         self._save()
-        self.page.route("**/tokens-publish", lambda route: None)
+        # Simulate a request that never answers at the fetch boundary. A
+        # Playwright route would leave a paused route task behind after the
+        # product's AbortController cancels the request; the fetch stub keeps
+        # the timeout real (the signal is the product's own) without leaking
+        # a Page._on_route task into the next test.
+        self.page.evaluate(
+            """() => {
+              const original = window.fetch;
+              let hung = true;
+              window.fetch = (input, init) => {
+                const url = typeof input === "string" ? input : input.url;
+                if (hung && url.includes("/tokens-publish")) {
+                  hung = false;
+                  return new Promise((resolve, reject) => {
+                    const signal = init && init.signal;
+                    if (signal) {
+                      signal.addEventListener("abort", () => {
+                        const error = new Error("aborted");
+                        error.name = "AbortError";
+                        reject(error);
+                      });
+                    }
+                  });
+                }
+                return original(input, init);
+              };
+            }"""
+        )
         button = self.page.locator("#tokens-publish")
         button.click()
         expect(button).to_be_disabled()
@@ -825,7 +852,6 @@ class DesignSystemJourneyTest(unittest.TestCase):
         expect(self.page.locator("#tokens-error")).to_contain_text("timeout")
         expect(self.page.locator("#tokens-error")).to_contain_text("重试")
         expect(button).to_be_enabled()
-        self.page.unroute("**/tokens-publish")
         self._publish(1)
 
     def test_a_non_token_asset_has_no_design_system_entry(self) -> None:
@@ -7735,6 +7761,2615 @@ class WorkspaceNavigationOwnershipTest(unittest.TestCase):
         expect(self.page.locator("#work-detail-state")).to_contain_text("等待确认发送范围")
         expect(self.page.locator("#work-detail-context")).to_contain_text(selection_id)
         expect(self.page.locator("#work-error")).to_be_hidden()
+
+
+
+class _ModuleInternalsCase(unittest.TestCase):
+    """在浏览器中运行 internal unit 与 component behavior，不冒充用户旅程。
+
+    仅改写内存中的响应副本，去掉启动调用并导出测试入口；不改产品源码。
+    子类直接设置状态，故无论是否使用真实服务都不属于 browser journey。
+    断言覆盖返回状态、请求副作用或 DOM；不能仅靠“未抛异常”达标。
+    """
+
+    def setUp(self) -> None:
+        self.h = WorkbenchHarness(consume_bootstrap=False)
+        self.addCleanup(self.h.stop)
+        self.page = _BROWSER.new_page()
+        self.addCleanup(self.page.close)
+        self.page.goto(self.h.runtime.bootstrap_url)
+        expect(self.page.locator("#session-state")).to_contain_text("会话有效")
+        source = self.page.evaluate("() => fetch('/app.js').then(r => r.text())")
+        marker = "\nstartSession();"
+        self.assertIn(marker, source)
+        source = source[: source.rfind(marker)]
+        names = sorted(set(re.findall(
+            r"^(?:async )?function ([A-Za-z_$][\w$]*)\s*\(", source, re.M
+        )))
+        source += "\nexport { state, elements, " + ", ".join(names) + " };\n"
+        self.page.route(
+            "**/app-module-internals.js",
+            lambda route: route.fulfill(
+                status=200, body=source,
+                content_type="text/javascript; charset=utf-8",
+                headers={"Cache-Control": "no-store"},
+            ),
+        )
+        self.page.evaluate(
+            "async () => { window.__dpb = await import('/app-module-internals.js'); }"
+        )
+
+
+class DraftMirrorTests(_ModuleInternalsCase):
+    def test_apply_local_command_handles_every_kind(self) -> None:
+        result = self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              d.state.canvasDocument = { name: "画布", boards: [{
+                id: "b1", name: "首页", width: 1200, height: 800,
+                nodes: [
+                  { id: "n1", type: "text", props: { text: "A" },
+                    layout: { x: 0, y: 0, width: 10, height: 10, z: 0 }, children: [] },
+                  { id: "n2", type: "instance", props: { instanceId: "i1" },
+                    layout: { x: 5, y: 5, width: 20, height: 20, z: 1 }, children: [] },
+                ],
+                flowEdges: [],
+              }] };
+              const doc = d.state.canvasDocument;
+              d.applyLocalCommand({ kind: "board-add", boardId: "b2", name: "详情" });
+              d.applyLocalCommand({ kind: "board-rename", boardId: "b1", name: "首页2" });
+              d.applyLocalCommand({ kind: "board-rename", boardId: "missing", name: "x" });
+              d.applyLocalCommand({ kind: "board-resize", boardId: "b1", width: 640, height: 480 });
+              d.applyLocalCommand({ kind: "board-resize", boardId: "missing", width: 1, height: 1 });
+              d.applyLocalCommand({ kind: "node-add", boardId: "b1",
+                node: { id: "n3", type: "button", props: { label: "B" },
+                        layout: { x: 0, y: 0, width: 1, height: 1, z: 2 }, children: [] } });
+              d.applyLocalCommand({ kind: "node-move", boardId: "b1", nodeIds: ["n1", "missing"], dx: 1.2345, dy: 2 });
+              d.applyLocalCommand({ kind: "node-resize", boardId: "b1", nodeId: "n1",
+                layout: { x: 1, y: 2, width: 3, height: 4 } });
+              d.applyLocalCommand({ kind: "node-resize", boardId: "b1", nodeId: "missing",
+                layout: { width: 1 } });
+              const added = doc.boards[0].nodes.some((n) => n.id === "n3");
+              d.applyLocalCommand({ kind: "node-delete", boardId: "b1", nodeIds: ["n3"] });
+              d.applyLocalCommand({ kind: "node-duplicate", boardId: "b1", nodeIds: ["n1"] });
+              const duplicate = JSON.parse(JSON.stringify(doc.boards[0].nodes.slice(-1)[0]));
+              d.applyLocalCommand({ kind: "node-props", boardId: "b1", nodeId: "n1", props: { text: "B" } });
+              d.applyLocalCommand({ kind: "node-props", boardId: "b1", nodeId: "missing", props: { text: "B" } });
+              d.applyLocalCommand({ kind: "instance-params", boardId: "b1", nodeId: "n2", params: { size: 1 } });
+              d.applyLocalCommand({ kind: "instance-params", boardId: "b1", nodeId: "missing", params: {} });
+              d.applyLocalCommand({ kind: "node-group", boardId: "b1", nodeIds: ["n1", "n2"] });
+              d.applyLocalCommand({ kind: "node-group", boardId: "b1", nodeIds: [] });
+              d.applyLocalCommand({ kind: "unknown-kind", boardId: "b1" });
+              return {
+                boards: doc.boards.map((b) => ({ id: b.id, name: b.name, width: b.width, height: b.height })),
+                added, duplicate, group: doc.boards[0].nodes.slice(-1)[0],
+                nodeIds: doc.boards[0].nodes.map((n) => n.id),
+                moved: doc.boards[0].nodes[0].layout,
+                props: doc.boards[0].nodes[0].props,
+                instanceProps: doc.boards[0].nodes[1].props,
+              };
+            }"""
+        )
+        self.assertEqual([board["id"] for board in result["boards"]], ["b1", "b2"])
+        self.assertEqual(result["boards"][0]["name"], "首页2")
+        self.assertEqual(result["boards"][0]["width"], 640)
+        self.assertIn("n1", result["nodeIds"])
+        self.assertTrue(result["added"])
+        self.assertNotIn("n3", result["nodeIds"])
+        self.assertEqual(len(result["nodeIds"]), 4)
+        self.assertEqual(result["duplicate"]["layout"]["x"], 17)
+        self.assertEqual(result["duplicate"]["layout"]["y"], 18)
+        self.assertEqual(result["group"]["children"], ["n1", "n2"])
+        self.assertEqual(result["group"]["type"], "container")
+        self.assertEqual(result["boards"][0]["height"], 480)
+        self.assertEqual(result["moved"]["x"], 1)
+        self.assertEqual(result["props"]["text"], "B")
+        self.assertEqual(result["instanceProps"]["params"], {"size": 1})
+
+    def test_apply_local_command_without_a_document_is_a_noop(self) -> None:
+        self.page.evaluate("() => { window.__dpb.state.canvasDocument = null; }")
+        self.page.evaluate(
+            "() => window.__dpb.applyLocalCommand({kind: 'board-add', boardId: 'b1', name: 'x'})"
+        )
+        self.assertIsNone(
+            self.page.evaluate("() => window.__dpb.state.canvasDocument")
+        )
+
+    def test_canvas_content_and_label_cover_every_node_type(self) -> None:
+        result = self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              const nodes = [
+                { type: "text", props: { text: "T" } },
+                { type: "button", props: { label: "B" } },
+                { type: "link", props: {} },
+                { type: "image", props: { source: "s.png" } },
+                { type: "slot", props: { name: "main" } },
+                { type: "container", props: {} },
+              ];
+              const fields = nodes.map((n) => d.canvasContentField(n));
+              const labels = nodes.map((n) => d.canvasNodeLabel(n));
+              d.state.canvasInstances = new Map([
+                ["i1", { revisionNumber: 3 }],
+                ["i2", { revisionNumber: null }],
+              ]);
+              return {
+                fields,
+                labels,
+                instanceKnown: d.canvasNodeLabel({ type: "instance", props: { instanceId: "i1", params: { a: 1, b: 2 } } }),
+                instanceUnknown: d.canvasNodeLabel({ type: "instance", props: { instanceId: "i9" } }),
+                instanceNoRevision: d.canvasNodeLabel({ type: "instance", props: { instanceId: "i2" } }),
+              };
+            }"""
+        )
+        self.assertEqual([row["field"] for row in result["fields"]],
+                         ["text", "label", "label", "source", "name", "label"])
+        self.assertEqual(result["fields"][0]["label"], "文本")
+        self.assertEqual(result["fields"][0]["value"], "T")
+        self.assertEqual(result["labels"][0], "T")
+        self.assertEqual(result["labels"][2], "link")
+        self.assertEqual(result["labels"][3], "s.png")
+        self.assertEqual(result["labels"][4], "slot main")
+        self.assertEqual(result["labels"][5], "container")
+        self.assertIn("第 3 次修订", result["instanceKnown"])
+        self.assertIn("2 项", result["instanceKnown"])
+        self.assertIn("实例", result["instanceUnknown"])
+        self.assertIn("?", result["instanceNoRevision"])
+
+
+class UiStateTests(_ModuleInternalsCase):
+    def test_save_state_covers_all_kinds(self) -> None:
+        result = self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              const rows = {};
+              for (const kind of ["idle", "saved", "dirty", "saving", "failed", "conflict", "other"]) {
+                d.setCanvasSaveState(kind);
+                rows[kind] = {
+                  text: d.elements.canvasSaveState.textContent,
+                  retry: d.elements.canvasRetry.hidden,
+                  fork: d.elements.canvasFork.hidden,
+                  note: d.elements.canvasDirtyNote.hidden,
+                };
+              }
+              d.setCanvasSaveState("saved", "custom");
+              rows.custom = d.elements.canvasSaveState.textContent;
+              return rows;
+            }"""
+        )
+        self.assertEqual(result["idle"]["text"], "未载入画布")
+        self.assertEqual(result["saved"]["text"], "已保存（服务已确认）")
+        self.assertEqual(result["dirty"]["text"], "有未保存编辑…")
+        self.assertEqual(result["saving"]["text"], "保存中…")
+        self.assertIn("保存失败", result["failed"]["text"])
+        self.assertIn("保存冲突", result["conflict"]["text"])
+        self.assertEqual(result["other"]["text"], "other")
+        self.assertEqual(result["custom"], "custom")
+        self.assertFalse(result["failed"]["retry"])
+        self.assertFalse(result["conflict"]["fork"])
+        self.assertFalse(result["failed"]["note"])
+        self.assertFalse(result["conflict"]["note"])
+        self.assertTrue(result["idle"]["retry"])
+        self.assertTrue(result["idle"]["fork"])
+        self.assertTrue(result["idle"]["note"])
+
+    def test_mark_busy_applies_and_restores(self) -> None:
+        result = self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              const button = document.createElement("button");
+              button.textContent = "保存";
+              button.dataset.busyLabel = "正在保存";
+              document.body.append(button);
+              button.focus();
+              const release = d.markBusy(button);
+              const busy = { text: button.textContent, disabled: button.disabled,
+                             aria: button.getAttribute("aria-busy") };
+              release();
+              const restored = { text: button.textContent, disabled: button.disabled,
+                                 aria: button.getAttribute("aria-busy"),
+                                 focused: document.activeElement === button };
+              const plain = document.createElement("button");
+              plain.textContent = "普通";
+              document.body.append(plain);
+              const releasePlain = d.markBusy(plain);
+              const defaultLabel = plain.textContent;
+              releasePlain();
+              return { busy, restored, defaultLabel };
+            }"""
+        )
+        self.assertEqual(result["busy"], {"text": "正在保存", "disabled": True, "aria": "true"})
+        self.assertEqual(result["restored"]["text"], "保存")
+        self.assertFalse(result["restored"]["disabled"])
+        self.assertIsNone(result["restored"]["aria"])
+        self.assertTrue(result["restored"]["focused"])
+        self.assertEqual(result["defaultLabel"], "处理中…")
+
+    def test_selection_reads_and_rendering(self) -> None:
+        result = self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              d.state.canvasDocument = { boards: [
+                { id: "b1", nodes: [
+                  { id: "n1", type: "text", props: {} },
+                  { id: "n2", type: "button", props: {} },
+                ] },
+                { id: "b2", nodes: [] },
+              ] };
+              d.state.canvasBoardId = "b2";
+              const fallback = d.activeBoard().id;
+              d.state.canvasBoardId = "missing";
+              const first = d.activeBoard().id;
+              d.state.canvasBoardId = "b1";
+              d.state.canvasSelection = ["n1"];
+              d.renderCanvasSelection();
+              const one = d.elements.canvasSelection.textContent;
+              d.state.canvasSelection = ["n1", "n2"];
+              d.renderCanvasSelection();
+              const two = d.elements.canvasSelection.textContent;
+              d.state.canvasSelection = [];
+              d.renderCanvasSelection();
+              const none = d.elements.canvasSelection.textContent;
+              d.state.canvasDocument = null;
+              const noBoard = d.activeBoard();
+              const noNodes = d.selectedNodes();
+              return { fallback, first, one, two, none, noBoard, noNodes };
+            }"""
+        )
+        self.assertEqual(result["fallback"], "b2")
+        self.assertEqual(result["first"], "b1")
+        self.assertEqual(result["one"], "已选择 text 节点")
+        self.assertEqual(result["two"], "已选择 2 个节点")
+        self.assertEqual(result["none"], "未选择任何节点")
+        self.assertIsNone(result["noBoard"])
+        self.assertEqual(result["noNodes"], [])
+
+    def test_unsaved_edit_detection_covers_states(self) -> None:
+        result = self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              const rows = {};
+              d.state.retainedCanvasDraft = { any: 1 };
+              rows.retained = d.canvasHasUnsavedEdits();
+              d.state.retainedCanvasDraft = null;
+              d.state.canvasProject = null;
+              rows.noProject = d.canvasHasUnsavedEdits();
+              d.state.canvasProject = { projectId: "p" };
+              d.state.canvasQueue = [{}];
+              rows.queued = d.canvasHasUnsavedEdits();
+              d.state.canvasQueue = [];
+              d.state.canvasSaveState = "failed";
+              rows.failed = d.canvasHasUnsavedEdits();
+              d.state.canvasSaveState = "saved";
+              d.state.canvasInFlight = Promise.resolve();
+              rows.inFlight = d.canvasHasUnsavedEdits();
+              d.state.canvasInFlight = null;
+              rows.clean = d.canvasHasUnsavedEdits();
+              return rows;
+            }"""
+        )
+        self.assertTrue(result["retained"])
+        self.assertFalse(result["noProject"])
+        self.assertTrue(result["queued"])
+        self.assertTrue(result["failed"])
+        self.assertTrue(result["inFlight"])
+        self.assertFalse(result["clean"])
+
+    def test_resolve_discard_restores_and_drops_held_commands(self) -> None:
+        result = self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              const a = { id: "a" }, b = { id: "b" };
+              d.state.canvasQueue = [a, b];
+              d.state.canvasDiscardHold = new Set([a]);
+              d.resolveCanvasDiscard({ restore: true });
+              const restored = d.state.canvasQueue.map((item) => item.id);
+              d.state.canvasQueue = [a, b];
+              d.state.canvasDiscardHold = new Set([a]);
+              d.resolveCanvasDiscard({ restore: false });
+              const dropped = d.state.canvasQueue.map((item) => item.id);
+              return { restored, dropped };
+            }"""
+        )
+        self.assertEqual(result["restored"], ["a", "b"])
+        self.assertEqual(result["dropped"], ["b"])
+
+    def test_commit_navigation_handles_session_failure(self) -> None:
+        result = self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              d.state.sessionFailed = true;
+              const blocked = d.commitProjectNavigation("p1");
+              const blockedState = { current: d.state.currentProjectId,
+                server: d.state.serverCurrentProjectId,
+                navigationBlocked: d.state.navigationBlocked };
+              d.state.sessionFailed = false;
+              d.state.currentProjectId = null;
+              const changed = d.commitProjectNavigation("p1");
+              const unchanged = d.commitProjectNavigation("p1");
+              return { blocked, blockedState, changed, unchanged,
+                       current: d.state.currentProjectId,
+                       server: d.state.serverCurrentProjectId,
+                       blockedFlag: d.state.navigationBlocked };
+            }"""
+        )
+        self.assertFalse(result["blocked"])
+        self.assertIsNone(result["blockedState"]["current"])
+        self.assertIsNone(result["blockedState"]["server"])
+        self.assertFalse(result["blockedState"]["navigationBlocked"])
+        self.assertTrue(result["changed"])
+        self.assertTrue(result["unchanged"])
+        self.assertEqual(result["current"], "p1")
+        self.assertEqual(result["server"], "p1")
+        self.assertFalse(result["blockedFlag"])
+
+
+class DialogTests(_ModuleInternalsCase):
+    def test_alert_dialog_cancel_and_confirm(self) -> None:
+        self.page.evaluate(
+            """() => { window.__dialog = window.__dpb.openDialog({message: "继续？", text: false}); }"""
+        )
+        expect(self.page.locator("#dpb-dialog")).to_be_visible()
+        self.assertEqual(
+            self.page.evaluate("() => document.querySelector('#dpb-dialog .dialog-box').getAttribute('role')"),
+            "alertdialog",
+        )
+        self.page.locator(".dialog-cancel").click()
+        self.assertFalse(self.page.evaluate("() => window.__dialog"))
+
+        self.page.evaluate(
+            """() => { window.__dialog = window.__dpb.openDialog({message: "继续？", text: false}); }"""
+        )
+        self.page.locator(".dialog-ok").click()
+        self.assertTrue(self.page.evaluate("() => window.__dialog"))
+
+    def test_text_dialog_enter_escape_and_default(self) -> None:
+        self.page.evaluate(
+            """() => { window.__dialog = window.__dpb.openDialog({message: "名字", defaultValue: "默认", text: true}); }"""
+        )
+        input_box = self.page.locator("#dpb-dialog input")
+        self.assertEqual(input_box.input_value(), "默认")
+        self.page.keyboard.press("Enter")
+        self.assertEqual(self.page.evaluate("() => window.__dialog"), "默认")
+
+        self.page.evaluate(
+            """() => { window.__dialog = window.__dpb.openDialog({message: "名字", text: true}); }"""
+        )
+        self.page.keyboard.press("Escape")
+        self.assertIsNone(self.page.evaluate("() => window.__dialog"))
+
+    def test_a_second_dialog_finishes_the_first(self) -> None:
+        self.page.evaluate(
+            """() => {
+              window.__first = window.__dpb.openDialog({message: "先", text: false});
+              window.__second = window.__dpb.openDialog({message: "后", defaultValue: "x", text: true});
+            }"""
+        )
+        self.assertFalse(self.page.evaluate("() => window.__first"))
+        self.page.locator(".dialog-cancel").click()
+        self.assertIsNone(self.page.evaluate("() => window.__second"))
+
+
+class _CanvasInternalsCase(_ModuleInternalsCase):
+    def setUp(self) -> None:
+        self.h = WorkbenchHarness(consume_bootstrap=False)
+        self.addCleanup(self.h.stop)
+        self.page = _BROWSER.new_page()
+        self.addCleanup(self.page.close)
+        self.page.goto(self.h.runtime.bootstrap_url)
+        expect(self.page.locator("#session-state")).to_contain_text("会话有效")
+        source = self.page.evaluate("() => fetch('/app.js').then(r => r.text())")
+        marker = "\nstartSession();"
+        self.assertIn(marker, source)
+        source = source[: source.rfind(marker)]
+        names = sorted(set(re.findall(
+            r"^(?:async )?function ([A-Za-z_$][\w$]*)\s*\(", source, re.M
+        )))
+        source += "\nexport { state, elements, " + ", ".join(names) + " };\n"
+        self.page.route(
+            "**/app-canvas-internals.js",
+            lambda route: route.fulfill(
+                status=200, body=source,
+                content_type="text/javascript; charset=utf-8",
+                headers={"Cache-Control": "no-store"},
+            ),
+        )
+        self.page.evaluate(
+            "async () => { window.__dpb = await import('/app-canvas-internals.js'); }"
+        )
+
+    def _prepare_canvas(self) -> None:
+        self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              d.state.token = "test-token";
+              d.state.sessionFailed = false;
+              d.state.projects = [{ projectId: "p1", name: "P",
+                connectionState: "connected", grantScopes: ["read", "write"] }];
+              d.state.canvasProject = { projectId: "p1", name: "P" };
+              d.state.canvas = { canvasId: "c1", counter: 1 };
+              d.state.canvasCounter = 1;
+              d.state.canvasBoardId = "b1";
+              d.state.canvasSelection = [];
+              d.state.canvasQueue = [];
+              d.state.canvasDiscardHold = new Set();
+              d.state.canvasDocument = { name: "画布", boards: [{
+                id: "b1", name: "首页", width: 1000, height: 800,
+                nodes: [
+                  { id: "n1", type: "text", props: { text: "A" },
+                    layout: { x: 10, y: 10, width: 100, height: 50, z: 0 }, children: [] },
+                  { id: "n2", type: "container", props: {},
+                    layout: { x: 200, y: 100, width: 200, height: 100, z: 1 }, children: [] },
+                ],
+                flowEdges: [],
+              }] };
+              const stage = d.elements.canvasStage;
+              stage.getBoundingClientRect = () => ({ left: 0, top: 0, right: 800,
+                bottom: 600, width: 800, height: 600 });
+              d.elements.canvasViewport.setPointerCapture = () => {};
+              d.state.canvasView = { scale: 1, x: 0, y: 0 };
+            }"""
+        )
+
+    def test_pointer_gestures_cover_pan_box_move_and_resize(self) -> None:
+        self._prepare_canvas()
+        result = self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              const nodeEl = document.createElement("div");
+              nodeEl.className = "canvas-node";
+              nodeEl.dataset.nodeId = "n1";
+              const resizeEl = document.createElement("div");
+              resizeEl.className = "canvas-node canvas-resize-handle";
+              resizeEl.dataset.nodeId = "n2";
+              const plain = document.createElement("div");
+              const ev = (target, extra) => ({ button: 0, altKey: false, shiftKey: false,
+                metaKey: false, ctrlKey: false, clientX: 10, clientY: 10, pointerId: 1,
+                preventDefault() {}, target, ...extra });
+              d.updateCanvasGesture({ clientX: 1, clientY: 1 });
+              d.endCanvasGesture({ shiftKey: false });
+              d.beginCanvasGesture(ev(plain, { altKey: true }));
+              d.updateCanvasGesture({ clientX: 40, clientY: 50 });
+              d.endCanvasGesture({ shiftKey: false });
+              const panned = { ...d.state.canvasView };
+              d.beginCanvasGesture(ev(plain, { altKey: false }));
+              d.updateCanvasGesture({ clientX: 200, clientY: 200 });
+              d.endCanvasGesture({ shiftKey: false });
+              const boxed = [...d.state.canvasSelection];
+              d.state.canvasSelection = ["n2"];
+              d.beginCanvasGesture(ev(plain, { altKey: false }));
+              d.updateCanvasGesture({ clientX: 0, clientY: 0 });
+              d.updateCanvasGesture({ clientX: 300, clientY: 300 });
+              d.endCanvasGesture({ shiftKey: true });
+              const boxedAdditive = [...d.state.canvasSelection];
+              d.beginCanvasGesture(ev(nodeEl, { clientX: 20, clientY: 20 }));
+              d.updateCanvasGesture({ clientX: 50, clientY: 60 });
+              d.endCanvasGesture({ shiftKey: false });
+              const moved = d.state.canvasDocument.boards[0].nodes[0].layout;
+              d.state.canvasSelection = ["n2"];
+              d.beginCanvasGesture(ev(resizeEl, { clientX: 200, clientY: 100 }));
+              d.updateCanvasGesture({ clientX: 260, clientY: 160 });
+              d.endCanvasGesture({ shiftKey: false });
+              const resized = d.state.canvasDocument.boards[0].nodes[1].layout;
+              d.state.canvasQueue = [];
+              clearTimeout(d.state.canvasTimers.debounce);
+              clearTimeout(d.state.canvasTimers.deadline);
+              return { panned, boxed, boxedAdditive, moved, resized };
+            }"""
+        )
+        self.assertEqual(result["panned"], {"scale": 1, "x": 30, "y": 40})
+        self.assertEqual(result["boxed"], ["n1"])
+        self.assertIn("n2", result["boxedAdditive"])
+        self.assertGreater(result["moved"]["x"], 10)
+        self.assertGreater(result["moved"]["y"], 10)
+        self.assertEqual(result["resized"]["width"], 260)
+        self.assertEqual(result["resized"]["height"], 160)
+
+    def test_canvas_keydown_covers_every_branch(self) -> None:
+        self._prepare_canvas()
+        result = self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              const keys = [];
+              const send = (key, extra = {}) => {
+                const event = { key, shiftKey: false, ctrlKey: false, metaKey: false,
+                  preventDefault() { keys.push(key); }, target: document.body, ...extra };
+                d.canvasKeydown(event);
+              };
+              d.state.canvasSelection = ["n1"];
+              const positions = [];
+              for (const key of ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]) {
+                send(key);
+                const { x, y } = d.state.canvasDocument.boards[0].nodes[0].layout;
+                positions.push([x, y]);
+              }
+              d.state.canvasSelection = ["n1"];
+              send("d", { ctrlKey: true });
+              const duplicateCount = d.state.canvasDocument.boards[0].nodes.length;
+              send("g", { ctrlKey: true });
+              send("a", { ctrlKey: true });
+              const selectedAll = [...d.state.canvasSelection];
+              send("Escape");
+              const escaped = [...d.state.canvasSelection];
+              send("+");
+              const zoomedIn = d.state.canvasView.scale;
+              send("-");
+              const zoomedOut = d.state.canvasView.scale;
+              send("Tab");
+              d.state.canvasSelection = ["n2"];
+              send("Delete");
+              const remaining = d.state.canvasDocument.boards[0].nodes.map((n) => n.id);
+              const deletedSelection = [...d.state.canvasSelection];
+              d.state.canvas = null;
+              send("ArrowLeft");
+              d.state.canvasQueue = [];
+              clearTimeout(d.state.canvasTimers.debounce);
+              clearTimeout(d.state.canvasTimers.deadline);
+              return { keys, selectedAll, positions, duplicateCount, escaped, zoomedIn, zoomedOut, remaining, deletedSelection };
+            }"""
+        )
+        self.assertIn("ArrowLeft", result["keys"])
+        self.assertNotIn("Tab", result["keys"])
+        self.assertIn("+", result["keys"])
+        self.assertIn("-", result["keys"])
+        self.assertTrue({"n1", "n2"} <= set(result["selectedAll"]))
+        self.assertEqual(result["positions"], [[9, 10], [10, 10], [10, 9], [10, 10]])
+        self.assertEqual(result["duplicateCount"], 3)
+        self.assertEqual(result["escaped"], [])
+        self.assertAlmostEqual(result["zoomedIn"], 1.1)
+        self.assertAlmostEqual(result["zoomedOut"], 1)
+        self.assertNotIn("n2", result["remaining"])
+        self.assertEqual(result["deletedSelection"], [])
+
+    def test_flush_canvas_queue_covers_success_and_failures(self) -> None:
+        self._prepare_canvas()
+        self.page.route(
+            "**/api/v1/projects/p1/actions/canvases/c1/commands",
+            lambda route: route.fulfill(
+                status=200,
+                json={"result": {"canvas": {"canvasId": "c1", "counter": 2},
+                                  "document": {"boards": []}, "history": {}},
+                      "counter": 2},
+            ),
+        )
+        self.assertTrue(
+            self.page.evaluate(
+                """async () => {
+                  const d = window.__dpb;
+                  d.state.canvasQueue = [{ kind: "node-props", boardId: "b1",
+                    nodeId: "n1", props: { text: "B" } }];
+                  return await d.flushCanvasQueue();
+                }"""
+            )
+        )
+        self.assertEqual(
+            self.page.evaluate("() => window.__dpb.state.canvasSaveState"), "saved"
+        )
+        self.assertFalse(self.page.evaluate("() => window.__dpb.flushCanvasQueue()"))
+        self.assertFalse(
+            self.page.evaluate(
+                """async () => { const d = window.__dpb; d.state.canvas = null;
+                  return await d.flushCanvasQueue(); }"""
+            )
+        )
+        self._prepare_canvas()
+        self.assertFalse(
+            self.page.evaluate(
+                """async () => { const d = window.__dpb;
+                  const held = { kind: "node-props", boardId: "b1", nodeId: "n1", props: {} };
+                  d.state.canvasQueue = [held];
+                  d.state.canvasDiscardHold = new Set([held]);
+                  return await d.flushCanvasQueue(); }"""
+            )
+        )
+        self._prepare_canvas()
+        self.assertFalse(
+            self.page.evaluate(
+                """async () => { const d = window.__dpb; d.state.token = null;
+                  d.state.canvasQueue = [{ kind: "node-props", boardId: "b1",
+                    nodeId: "n1", props: {} }];
+                  return await d.flushCanvasQueue(); }"""
+            )
+        )
+
+    def test_flush_canvas_queue_reports_conflict_and_generic_failure(self) -> None:
+        self._prepare_canvas()
+        self.page.route(
+            "**/api/v1/projects/p1/actions/canvases/c1/commands",
+            lambda route: route.fulfill(
+                status=409, json={"error": {"message": "conflict", "code": "conflict"}}
+            ),
+        )
+        self.assertFalse(
+            self.page.evaluate(
+                """async () => { const d = window.__dpb;
+                  d.state.canvasQueue = [{ kind: "node-props", boardId: "b1",
+                    nodeId: "n1", props: {} }];
+                  return await d.flushCanvasQueue(); }"""
+            )
+        )
+        self.assertEqual(
+            self.page.evaluate("() => window.__dpb.state.canvasSaveState"), "conflict"
+        )
+        self.page.unroute("**/api/v1/projects/p1/actions/canvases/c1/commands")
+        self.page.route(
+            "**/api/v1/projects/p1/actions/canvases/c1/commands",
+            lambda route: route.fulfill(
+                status=500, json={"error": {"message": "boom", "code": "internal"}}
+            ),
+        )
+        self._prepare_canvas()
+        self.assertFalse(
+            self.page.evaluate(
+                """async () => { const d = window.__dpb;
+                  d.state.canvasQueue = [{ kind: "node-props", boardId: "b1",
+                    nodeId: "n1", props: {} }];
+                  return await d.flushCanvasQueue(); }"""
+            )
+        )
+        self.assertEqual(
+            self.page.evaluate("() => window.__dpb.state.canvasSaveState"), "failed"
+        )
+
+    def test_undo_redo_success_conflict_and_failure(self) -> None:
+        self._prepare_canvas()
+        self.page.route(
+            "**/api/v1/projects/p1/actions/canvases/c1/undo",
+            lambda route: route.fulfill(
+                status=200, json={"result": {"canvas": {"canvasId": "c1",
+                    "counter": 2}, "document": {"boards": []}}, "counter": 2}
+            ),
+        )
+        self.page.evaluate("async () => await window.__dpb.canvasUndoRedo('undo')")
+        self.assertEqual(
+            self.page.evaluate("() => window.__dpb.state.canvasSaveState"), "saved"
+        )
+        self.page.unroute("**/api/v1/projects/p1/actions/canvases/c1/undo")
+        self.page.route(
+            "**/api/v1/projects/p1/actions/canvases/c1/redo",
+            lambda route: route.fulfill(
+                status=409, json={"error": {"message": "conflict", "code": "conflict"}}
+            ),
+        )
+        self.page.evaluate("async () => await window.__dpb.canvasUndoRedo('redo')")
+        self.assertEqual(
+            self.page.evaluate("() => window.__dpb.state.canvasSaveState"), "conflict"
+        )
+        self.page.unroute("**/api/v1/projects/p1/actions/canvases/c1/redo")
+        self.page.route(
+            "**/api/v1/projects/p1/actions/canvases/c1/redo",
+            lambda route: route.fulfill(
+                status=500, json={"error": {"message": "boom", "code": "internal"}}
+            ),
+        )
+        self.page.evaluate("async () => await window.__dpb.canvasUndoRedo('redo')")
+        self.assertFalse(
+            self.page.evaluate("() => document.querySelector('#canvas-error').hidden")
+        )
+
+    def test_place_asset_on_canvas_success_and_failure(self) -> None:
+        self._prepare_canvas()
+        self.page.route(
+            "**/api/v1/projects/p1/actions/instances",
+            lambda route: route.fulfill(
+                status=200, json={"result": {"instanceId": "i1", "assetId": "a1",
+                    "revisionNumber": 1}}
+            ),
+        )
+        self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              d.elements.canvasPanel.hidden = false;
+              await d.placeAssetOnCanvas({ assetId: "a1", name: "A" }, { x: 12, y: 34 });
+            }"""
+        )
+        node = self.page.evaluate(
+            "() => window.__dpb.state.canvasDocument.boards[0].nodes.slice(-1)[0]"
+        )
+        self.assertEqual(node["type"], "instance")
+        self.assertEqual(node["layout"]["x"], 12)
+        self.assertEqual(node["layout"]["y"], 34)
+        self.page.unroute("**/api/v1/projects/p1/actions/instances")
+        self.page.route(
+            "**/api/v1/projects/p1/actions/instances",
+            lambda route: route.fulfill(
+                status=500, json={"error": {"message": "boom", "code": "internal"}}
+            ),
+        )
+        self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              await d.placeAssetOnCanvas({ assetId: "a1", name: "A" }, {});
+            }"""
+        )
+        self.assertFalse(
+            self.page.evaluate("() => document.querySelector('#canvas-error').hidden")
+        )
+
+    def test_node_spacing_and_content_cover_leaf_and_container(self) -> None:
+        self._prepare_canvas()
+        result = self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              const queued = () => d.state.canvasQueue.length;
+              d.state.canvasSelection = ["n1"];
+              d.applyNodeSpacing();
+              const leafQueue = queued();
+              d.state.canvasSelection = ["n2"];
+              d.elements.propGap.value = "";
+              d.elements.propPadding.value = "";
+              d.elements.propDirection.value = "";
+              d.elements.propAlign.value = "";
+              d.elements.propColumns.value = "";
+              d.applyNodeSpacing();
+              const emptyQueue = queued();
+              d.elements.propGap.value = "8px";
+              d.elements.propPadding.value = "4px";
+              d.elements.propDirection.value = "horizontal";
+              d.elements.propAlign.value = "center";
+              d.elements.propColumns.value = "2";
+              d.applyNodeSpacing();
+              const fullQueue = queued();
+              const props = d.state.canvasQueue[0].props;
+              d.state.canvasSelection = ["n1"];
+              d.elements.propContent.value = "新文本";
+              d.applyNodeContent();
+              const content = d.state.canvasDocument.boards[0].nodes[0].props.text;
+              const contentQueue = queued();
+              d.state.canvasSelection = ["n1", "n2"];
+              d.applyNodeContent();
+              const multipleQueue = queued();
+              d.state.canvasQueue = [];
+              clearTimeout(d.state.canvasTimers.debounce);
+              clearTimeout(d.state.canvasTimers.deadline);
+              return { leafQueue, emptyQueue, fullQueue, props, content, contentQueue, multipleQueue };
+            }"""
+        )
+        self.assertEqual(result["leafQueue"], 0)
+        self.assertEqual(result["emptyQueue"], 0)
+        self.assertEqual(result["fullQueue"], 1)
+        self.assertEqual(result["content"], "新文本")
+        self.assertEqual(result["contentQueue"], 2)
+        self.assertEqual(result["multipleQueue"], 2)
+        self.assertEqual(result["props"], {"gap": "8px", "padding": "4px",
+                                           "direction": "horizontal", "align": "center",
+                                           "columns": 2})
+
+
+class _LoaderInternalsCase(_ModuleInternalsCase):
+    def project(self, name: str = "Loader") -> dict:
+        directory = self.h.make_directory(name.lower().replace(" ", "-"))
+        (directory / "brand.md").write_text("# Brand\n", encoding="utf-8")
+        registered = self.h.register(directory, name=name)
+        assert registered.status == 200, registered.text
+        result = registered.json["result"]
+        result["canonicalPath"] = str(directory.resolve())
+        granted = self.h.grant(project_id=result["projectId"], scopes=["read", "write"],
+                               expected_counter=0)
+        assert granted.status == 200, granted.text
+        return result
+
+    def set_project_state(self, project: dict) -> None:
+        self.page.evaluate(
+            """([project, token]) => {
+              const d = window.__dpb;
+              d.state.token = token;
+              d.state.projects = [{ ...project, connectionState: "connected",
+                grantScopes: ["read", "write"] }];
+              d.state.ownerProject = project;
+              d.state.proposalsProject = project;
+              d.state.workProject = project;
+              d.state.tokensProject = project;
+              d.state.documentProject = project;
+              d.state.canvasProject = project;
+              d.state.lifeProject = project;
+              d.state.assetsProject = project;
+              d.state.contextProjectId = project.projectId;
+              d.state.tokensAsset = { assetId: "a1", name: "tokens" };
+              d.state.canvas = { canvasId: "c1", counter: 1 };
+              d.state.canvasCounter = 1;
+              d.state.canvasBoardId = "b1";
+              for (const key of ["ownerPanel", "proposalsPanel", "workPanel",
+                                 "tokensPanel", "documentPanel", "canvasPanel",
+                                 "lifePanel", "settingsPanel"]) {
+                if (d.elements[key]) d.elements[key].hidden = false;
+              }
+            }""",
+            [project, self.h.token],
+        )
+
+
+class EmptyStateLoaderTests(_LoaderInternalsCase):
+    def test_loaders_are_noops_without_their_state(self) -> None:
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              const names = [
+                "loadOwnerRuns", "loadOwnerConfirmations", "loadLifecycle",
+                "loadArchiveOverview", "loadBlobIntegrity", "loadProposals",
+                "loadWorkRequests", "loadTokenDocument", "loadTokenValidation",
+                "loadTokenDiff", "loadTokenAffected", "loadSnapshots",
+                "loadCanvas", "loadProjectInstances", "loadOwnerRun",
+              ];
+              const failed = [];
+              let requests = 0;
+              const originalFetch = window.fetch;
+              window.fetch = (...args) => { requests += 1; return originalFetch(...args); };
+              for (const name of names) {
+                if (typeof d[name] !== "function") { failed.push(name + ":missing"); continue; }
+                try { await d[name](); } catch (error) { failed.push(name + ":" + error); }
+              }
+              for (const [name, arg] of [
+                ["renderWorkDetail", null], ["renderProposals", null],
+                ["renderCanvasProps", null], ["renderWorkList", null],
+                ["renderScheme", null],
+              ]) {
+                if (typeof d[name] !== "function") { failed.push(name + ":missing"); continue; }
+                try { d[name](arg); } catch (error) { failed.push(name + ":" + error); }
+              }
+              window.fetch = originalFetch;
+              return { failed, requests, canvas: d.state.canvas, project: d.state.currentProjectId };
+            }"""
+        )
+        self.assertEqual(result["failed"], [])
+        self.assertEqual(result["requests"], 0)
+        self.assertIsNone(result["canvas"])
+        self.assertIsNone(result["project"])
+
+
+class FailurePathLoaderTests(_LoaderInternalsCase):
+    def test_every_loader_reports_a_server_failure(self) -> None:
+        project = self.project()
+        self.set_project_state(project)
+        self.page.route(
+            "**/api/v1/**",
+            lambda route: route.fulfill(
+                status=500,
+                json={"error": {"message": "boom", "code": "internal"}},
+            ),
+        )
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              const failed = [];
+              const cases = [
+                ["loadOwnerRuns", "ownerError"],
+                ["loadOwnerConfirmations", "ownerError"],
+                ["loadLifecycle", "lifeError"],
+                ["loadArchiveOverview", "lifeError"],
+                ["loadProposals", "proposalsError"],
+                ["loadWorkRequests", "workError"],
+                ["loadTokenDocument", "tokensError"],
+                ["loadTokenValidation", "tokensError"],
+                ["loadTokenAffected", "tokensError"],
+                ["loadSnapshots", "canvasError"],
+                ["loadProjectInstances", "canvasError"],
+              ];
+              for (const [name, errorKey] of cases) {
+                if (typeof d[name] !== "function") { failed.push(name + ":missing"); continue; }
+                d.elements[errorKey].hidden = true;
+                d.elements[errorKey].textContent = "";
+                try { await d[name](); } catch (error) { failed.push(name + ":" + error); continue; }
+                if (!d.elements[errorKey] || d.elements[errorKey].hidden || !d.elements[errorKey].textContent.includes("boom")) {
+                  failed.push(name + ":no-error");
+                }
+              }
+              return failed;
+            }"""
+        )
+        self.assertEqual(result, [])
+
+
+class SuccessPathLoaderTests(_LoaderInternalsCase):
+    def test_owner_runs_and_detail_render_from_a_real_projection(self) -> None:
+        project = self.project("Owner")
+        projection_dir = (
+            self.h.workspace / "owner" / ".design-playbook" / "runs" / "run-1"
+        )
+        projection_dir.mkdir(parents=True, exist_ok=True)
+        (projection_dir / "projection.json").write_text(
+            """{
+              "version": "owner-projection/v1",
+              "runId": "run-1",
+              "owner": "run-console",
+              "projectId": "%s",
+              "runner": "design-playbook run-console",
+              "generatedAt": "2026-12-03T00:00:00Z",
+              "artifacts": [],
+              "criteria": [{"criterionId": "c-1", "verdict": "pass",
+                "evidenceHashes": ["sha256:%s"]}],
+              "evidence": [{"evidenceId": "e-1", "kind": "screenshot",
+                "hash": "sha256:%s", "criterionId": "c-1"}],
+              "findings": []
+            }""" % (project["projectId"], "a" * 64, "a" * 64),
+            encoding="utf-8",
+        )
+        self.set_project_state(project)
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              d.state.ownerProject = d.state.projects[0];
+              await d.loadOwnerRuns();
+              const options = d.elements.ownerRun.options.length;
+              await d.loadOwnerConfirmations();
+              return { options,
+                       criteria: d.elements.ownerCriteria.textContent,
+                       confirmations: d.elements.ownerConfirmations.textContent };
+            }"""
+        )
+        self.assertEqual(result["options"], 1)
+        self.assertIn("c-1", result["criteria"])
+        self.assertIn("还没有人工确认", result["confirmations"])
+
+    def test_proposals_empty_list_renders(self) -> None:
+        project = self.project("Proposals")
+        self.set_project_state(project)
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              await d.loadProposals();
+              return { empty: d.elements.proposalsEmpty.hidden,
+                       items: d.elements.proposalItems.textContent,
+                       error: d.elements.proposalsError.hidden,
+                       errorText: d.elements.proposalsError.textContent };
+            }"""
+        )
+        self.assertTrue(result["error"], result)
+        self.assertFalse(result["empty"])
+        self.assertEqual(result["items"], "")
+
+    def test_work_requests_empty_list_renders(self) -> None:
+        project = self.project("Work")
+        self.set_project_state(project)
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              await d.loadWorkRequests();
+              return { text: d.elements.workList.textContent,
+                       error: d.elements.workError.hidden };
+            }"""
+        )
+        self.assertTrue(result["error"], result)
+        self.assertIn("还没有任务请求", result["text"])
+
+    def test_lifecycle_and_archive_views_load(self) -> None:
+        project = self.project("Life")
+        self.set_project_state(project)
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              await d.loadLifecycle();
+              const life = d.elements.lifeList.textContent;
+              await d.loadArchiveOverview();
+              const archive = d.elements.lifeOverviewList.textContent;
+              return { life, archive, note: d.elements.lifeOverviewNote.textContent, lifeError: d.elements.lifeError.hidden };
+            }"""
+        )
+        self.assertTrue(result["lifeError"], result)
+        self.assertIn("该过滤条件下没有资产", result["life"])
+        self.assertIn("还没有页面、方案、提案或运行记录", result["archive"])
+        self.assertIn("项目：Life", result["note"])
+        self.assertIn("页面 0 · 方案 0 · 提案 0 · 运行 0", result["note"])
+
+    def test_blob_integrity_and_backup_create(self) -> None:
+        project = self.project("Backup")
+        self.set_project_state(project)
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              await d.loadBlobIntegrity();
+              const integrity = d.elements.settingsDiagnostics.textContent;
+              await d.createBackup();
+              return { integrity, backup: d.elements.backupNote.textContent,
+                path: d.elements.backupVerifyPath.value,
+                restorePath: d.elements.restorePath.value,
+                error: d.elements.settingsError.hidden };
+            }"""
+        )
+        self.assertIn("内容完整性", result["integrity"])
+        self.assertTrue(result["error"], result)
+        self.assertIn("已创建备份", result["backup"])
+        self.assertIn("含凭证：否", result["backup"])
+        self.assertIn("含源仓库：否", result["backup"])
+        self.assertTrue(Path(result["path"]).is_file(), result)
+        self.assertEqual(result["path"], result["restorePath"])
+
+
+class ClientEntrypointNoContextTests(_ModuleInternalsCase):
+    def test_read_entrypoints_are_noops_without_context(self) -> None:
+        names = [
+            "loadProjects", "loadProposals", "loadAssets", "loadDocument",
+            "loadTokenDocument", "loadTokenValidation", "loadTokenAffected",
+            "loadTokenDiff", "loadCanvases", "loadCanvas", "loadProjectInstances",
+            "loadSnapshots", "loadWorkRequests", "loadOwnerRuns", "loadOwnerRun",
+            "loadOwnerConfirmations", "loadLifecycle", "loadArchiveOverview",
+            "loadLifeReferences", "loadBlobIntegrity",
+        ]
+        result = self.page.evaluate(
+            """async (names) => {
+              const d = window.__dpb;
+              const errors = [];
+              let requests = 0;
+              const originalFetch = window.fetch;
+              window.fetch = (...args) => { requests += 1; return originalFetch(...args); };
+              for (const name of names) {
+                if (typeof d[name] !== "function") { errors.push(name + ":missing"); continue; }
+                try {
+                  const value = d[name]();
+                  if (value && typeof value.then === "function") await value;
+                } catch (error) { errors.push(name + ":" + String(error)); }
+              }
+              window.fetch = originalFetch;
+              return { errors, requests, canvas: d.state.canvas, project: d.state.currentProjectId };
+            }""",
+            names,
+        )
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["requests"], 0)
+        self.assertIsNone(result["canvas"])
+        self.assertIsNone(result["project"])
+
+class ClientRendererEmptyStateTests(_ModuleInternalsCase):
+    def test_renderers_handle_empty_state(self) -> None:
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              const errors = [];
+              const rendered = {};
+              const observations = {
+                renderProjects: () => !d.elements.listEmpty.hidden && d.elements.table.hidden,
+                renderRemovedProjects: () => d.elements.removedProjects.hidden,
+                renderAssets: () => !d.elements.assetsEmpty.hidden && d.elements.assetItems.childElementCount === 0,
+                renderAssetDetail: () => d.elements.assetDetailHeading.textContent === "A" && d.elements.assetDocumentControls.hidden,
+                renderPreviewExternal: () => d.elements.assetPreviewExternal.hidden,
+                renderDocumentValidation: () => d.elements.documentValidation.textContent.includes("校验通过 · 0 项"),
+                renderInstance: () => d.elements.instanceFrame.hidden && d.elements.instanceVariants.textContent === "",
+                renderThemeOptions: () => d.elements.tokensTheme.options.length === 1 && d.elements.tokensTheme.options[0].textContent === "默认（不加主题）",
+                renderTokenValidation: () => d.elements.tokensValidation.textContent.includes("校验通过"),
+                renderCanvasNodes: () => d.elements.canvasStage.childElementCount === 0,
+                renderCanvasSelection: () => d.elements.canvasSelection.textContent === "未选择任何节点",
+                renderCanvasProps: () => d.elements.canvasNodeProps.hidden && d.elements.canvasBoardProps.hidden,
+                renderFlows: () => d.elements.flowList.textContent === "",
+                renderScheme: () => d.elements.schemeNote.textContent === "",
+                renderContext: () => d.elements.contextState.textContent === "还没有上下文选择。",
+                renderWorkContextNote: () => d.elements.workContextNote.textContent.includes("还没有上下文选择"),
+                renderWorkDetail: () => d.elements.workDetail.hidden,
+                renderWorkList: () => d.elements.workList.textContent.includes("还没有任务请求"),
+                renderLifeList: () => d.elements.lifeList.childElementCount === 0,
+                renderArchiveOverview: () => d.elements.lifeOverviewList.textContent.includes("还没有页面、方案、提案或运行记录"),
+                renderDiagnostics: () => d.elements.settingsDiagnostics.textContent.includes("已登记项目：0"),
+              };
+              const run = async (name, call) => {
+                if (typeof d[name] !== "function") { errors.push(name + ":missing"); return; }
+                try { await call(); rendered[name] = observations[name](); } catch (error) { errors.push(name + ":" + String(error)); }
+              };
+              d.state.projects = [];
+              d.state.removedProjects = [];
+              d.state.assets = [];
+              d.state.assetsProject = { projectId: "p1", name: "P" };
+              d.state.selectedAsset = { assetId: "a1", name: "A", kind: "markdown" };
+              d.state.selectedAssetId = "a1";
+              d.state.documentProject = { projectId: "p1", name: "P" };
+              d.state.documentAsset = null;
+              d.state.tokensProject = { projectId: "p1", name: "P" };
+              d.state.tokensAsset = null;
+              d.state.canvasProject = null;
+              d.state.canvas = null;
+              d.state.canvasDocument = { boards: [] };
+              d.state.canvasSelection = [];
+              d.state.workProject = null;
+              d.state.context = null;
+              d.state.lifeProject = null;
+              d.state.lifeData = null;
+              await run("renderProjects", () => d.renderProjects());
+              await run("renderRemovedProjects", () => d.renderRemovedProjects());
+              await run("renderAssets", () => d.renderAssets());
+              await run("renderAssetDetail", () => d.renderAssetDetail({ name: "A", kind: "markdown", lifecycle: "draft", capabilities: [], manifest: [] }));
+              await run("renderPreviewExternal", () => d.renderPreviewExternal({ externalResources: [] }));
+              await run("renderDocumentValidation", () => d.renderDocumentValidation({ valid: true, errors: [] }));
+              await run("renderInstance", () => d.renderInstance(null));
+              await run("renderThemeOptions", () => d.renderThemeOptions([]));
+              await run("renderTokenValidation", () => d.renderTokenValidation({ valid: true, errors: [] }));
+              await run("renderCanvasNodes", () => d.renderCanvasNodes([]));
+              await run("renderCanvasSelection", () => d.renderCanvasSelection());
+              await run("renderCanvasProps", () => d.renderCanvasProps());
+              await run("renderFlows", () => d.renderFlows());
+              await run("renderScheme", () => d.renderScheme(null));
+              await run("renderContext", () => d.renderContext(null));
+              await run("renderWorkContextNote", () => d.renderWorkContextNote());
+              await run("renderWorkDetail", () => d.renderWorkDetail(null));
+              await run("renderWorkList", () => d.renderWorkList());
+              await run("renderLifeList", () => d.renderLifeList());
+              await run("renderArchiveOverview", () => d.renderArchiveOverview({
+                project: { name: "P", archived: false }, pages: [], schemes: [],
+                proposals: [], runs: [] }));
+              await run("renderDiagnostics", () => d.renderDiagnostics());
+              return { errors, rendered };
+            }"""
+        )
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(len(result["rendered"]), 21)
+        for name, observed in result["rendered"].items():
+            with self.subTest(renderer=name):
+                self.assertIs(observed, True, name)
+
+class ClientVerbTests(_ModuleInternalsCase):
+    def _ready(self, panel: str = "proposalsPanel") -> None:
+        self.page.evaluate(
+            """(panel) => {
+              const d = window.__dpb;
+              d.state.token = "test-token";
+              d.state.sessionFailed = false;
+              const project = { projectId: "p1", name: "P",
+                canonicalPath: "C:/work", grantScopes: ["read", "write"] };
+              d.state.projects = [{ ...project, connectionState: "connected" }];
+              d.state.proposalsProject = project;
+              d.state.lifeProject = project;
+              d.state.tokensProject = project;
+              d.state.workProject = project;
+              d.state.tokensAsset = { assetId: "a1", name: "tokens" };
+              for (const key of ["proposalsPanel", "lifePanel", "tokensPanel",
+                                 "workPanel", "settingsPanel", "canvasPanel"]) {
+                if (d.elements[key]) d.elements[key].hidden = false;
+              }
+              if (panel === "workPanel") {
+                d.state.workSelectedId = "req1";
+                d.state.workRequests = [{ requestId: "req1", title: "T",
+                  state: "waiting-for-agent", targetStack: "static-html",
+                  counter: 1, contextDigest: "sha256:digest" }];
+              }
+            }""",
+            panel,
+        )
+
+    def test_project_archive_and_notes_proposal(self) -> None:
+        self._ready()
+        self.page.route(
+            "**/api/v1/projects/p1/actions/project-archive",
+            lambda route: route.fulfill(status=200, json={"result": {"ok": True}}),
+        )
+        self.page.route(
+            "**/api/v1/projects/p1/lifecycle",
+            lambda route: route.fulfill(status=200, json={"assets": [], "counts": {}}),
+        )
+        self.page.evaluate("async () => await window.__dpb.projectArchive(true)")
+        self.page.wait_for_timeout(100)
+        self.assertIn(
+            "项目已归档", self.page.evaluate("() => window.__dpb.elements.live.textContent")
+        )
+        self.page.fill("#notes-path", "")
+        self.page.evaluate(
+            """() => window.__dpb.proposeNotes({ preventDefault() {} })"""
+        )
+        self.page.wait_for_timeout(100)
+        self.assertIn(
+            "说明提案需要", self.page.evaluate("() => window.__dpb.elements.live.textContent")
+        )
+        self.page.route(
+            "**/api/v1/projects/p1/actions/notes-propose",
+            lambda route: route.fulfill(
+                status=200, json={"result": {"proposal": {
+                    "proposalId": "pr1", "state": "pending",
+                    "changes": [{"path": "notes.md"}]}}}
+            ),
+        )
+        self.page.fill("#notes-path", "notes.md")
+        self.page.fill("#notes-text", "说明内容")
+        self.page.evaluate(
+            """() => window.__dpb.proposeNotes({ preventDefault() {} })"""
+        )
+        expect(self.page.locator("#notes-result")).to_contain_text("pr1")
+
+
+class BranchGapTests(_ModuleInternalsCase):
+    """internal unit：验证缺失上下文、错误响应与迟到应答的可观察契约。"""
+
+    def _install_fetch_control(self) -> None:
+        self.page.evaluate(
+            """() => {
+              window.__controlFetch = () => {
+                const original = window.fetch;
+                const queue = [];
+                window.fetch = (input, init) => new Promise((resolve, reject) => {
+                  queue.push({ input, init, resolve, reject });
+                });
+                return {
+                  queue,
+                  respond(index, status, payload) {
+                    const body = payload === undefined ? "" : JSON.stringify(payload);
+                    queue[index].resolve(new Response(body, {
+                      status,
+                      headers: { "Content-Type": "application/json" },
+                    }));
+                  },
+                  restore() { window.fetch = original; },
+                };
+              };
+            }"""
+        )
+
+    def test_project_dialog_actions_cover_cancel_and_failure_paths(self) -> None:
+        self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              const s = d.state;
+              const p1 = { projectId: "p1", name: "P1", canonicalPath: "C:/p1",
+                grantScopes: ["read", "write"], counter: 1 };
+              s.token = "test-token";
+              s.sessionFailed = false;
+              s.projects = [p1];
+              s.currentProjectId = "p1";
+              s.serverCurrentProjectId = "p1";
+              s.proposalsProject = p1;
+              s.ownerProject = p1;
+              s.lifeProject = p1;
+              window.__actionProject = p1;
+              window.__dialogRequests = [];
+              window.fetch = async (input, init) => { window.__dialogRequests.push({ url: String(input), method: init && init.method }); return new Response(
+                JSON.stringify({ error: { message: "boom", code: "internal" } }),
+                { status: 500, headers: { "Content-Type": "application/json" } }
+              ); };
+            }"""
+        )
+        cancel_actions = [
+            "window.__dpb.removeProject(window.__actionProject)",
+            "window.__dpb.editGrants(window.__actionProject)",
+            "window.__dpb.renameProject(window.__actionProject)",
+            "window.__dpb.deleteProjectData(window.__actionProject)",
+            "window.__dpb.rebindProject(window.__actionProject)",
+            "window.__dpb.backflowOwnerObject('r1', 'object', 'o1')",
+            "window.__dpb.confirmOwnerObject('r1', 'object', 'o1', 'sha256:x')",
+            "window.__dpb.recoverProposal({ proposalId: 'pr1' }, 'reapply')",
+            "window.__dpb.applyProposal({ proposalId: 'pr1', digest: 'sha256:x', changes: [] })",
+        ]
+        for expression in cancel_actions:
+            self.page.evaluate(f"() => {{ window.__task = {expression}; }}")
+            expect(self.page.locator("#dpb-dialog")).to_be_visible()
+            self.page.locator(".dialog-cancel").click()
+            self.page.evaluate("async () => await window.__task")
+            self.page.wait_for_timeout(20)
+
+        self.assertEqual(self.page.evaluate("() => window.__dialogRequests"), [])
+
+        ok_actions = [
+            "window.__dpb.removeProject(window.__actionProject)",
+            "window.__dpb.editGrants(window.__actionProject)",
+            "window.__dpb.renameProject(window.__actionProject)",
+            "window.__dpb.deleteProjectData(window.__actionProject)",
+            "window.__dpb.rebindProject(window.__actionProject)",
+            "window.__dpb.backflowOwnerObject('r1', 'object', 'o1')",
+            "window.__dpb.confirmOwnerObject('r1', 'object', 'o1', 'sha256:x')",
+            "window.__dpb.recoverProposal({ proposalId: 'pr1' }, 'rollback')",
+            "window.__dpb.applyProposal({ proposalId: 'pr1', digest: 'sha256:x', changes: [] })",
+        ]
+        error_keys = ["listError"] * 5 + ["ownerError"] * 2 + ["proposalsError"] * 2
+        for expression, error_key in zip(ok_actions, error_keys, strict=True):
+            self.page.evaluate(
+                "(key) => { const e = window.__dpb.elements[key]; e.hidden = true; e.textContent = ''; window.__dialogRequests = []; }",
+                error_key,
+            )
+            self.page.evaluate(f"() => {{ window.__task = {expression}; }}")
+            expect(self.page.locator("#dpb-dialog")).to_be_visible()
+            self.page.locator(".dialog-ok").click()
+            self.page.evaluate("async () => await window.__task")
+            result = self.page.evaluate(
+                "(key) => ({hidden: window.__dpb.elements[key].hidden, text: window.__dpb.elements[key].textContent, requests: window.__dialogRequests})",
+                error_key,
+            )
+            self.assertFalse(result["hidden"], expression)
+            self.assertIn("boom", result["text"], expression)
+            self.assertEqual(sum(request["method"] == "POST" for request in result["requests"]), 1, expression)
+            expect(self.page.locator("#dpb-dialog")).to_be_hidden()
+
+    def test_async_actions_cover_generic_failure_paths(self) -> None:
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              const s = d.state;
+              const p1 = { projectId: "p1", name: "P1", canonicalPath: "C:/p1",
+                grantScopes: ["read", "write"], connectionState: "connected" };
+              const setup = () => {
+                s.token = "test-token";
+                s.sessionFailed = false;
+                s.projects = [p1];
+                s.currentProjectId = "p1";
+                s.serverCurrentProjectId = "p1";
+                s.proposalsProject = p1;
+                s.proposals = [];
+                s.assetsProject = p1;
+                s.assets = [];
+                s.selectedAsset = null;
+                s.tokensProject = p1;
+                s.tokensAsset = { assetId: "t1", name: "tokens", kind: "tokens" };
+                s.tokensBuffer = null;
+                s.documentProject = p1;
+                s.documentAsset = { assetId: "a1", kind: "page", name: "p" };
+                s.documentBuffer = null;
+                s.canvasProject = p1;
+                s.canvas = { canvasId: "c1", counter: 1 };
+                s.canvasDocument = { boards: [{ id: "b1", nodes: [], flowEdges: [] }] };
+                s.canvasBoardId = "b1";
+                s.canvasSelection = [];
+                s.canvasQueue = [];
+                s.canvasInFlight = null;
+                s.canvasSaveState = "idle";
+                s.canvasInstances = new Map();
+                s.ownerProject = p1;
+                d.elements.ownerRun.replaceChildren(new Option("R1", "r1"));
+                d.elements.ownerRun.value = "r1";
+                s.ownerRuns = [];
+                s.ownerRun = null;
+                s.lifeProject = p1;
+                s.lifeSelected = { assetId: "la1", counter: 1, name: "life" };
+                s.workProject = p1;
+                s.workRequests = [];
+                s.workSelectedId = null;
+                s.context = { contextSelectionId: "ctx-1" };
+                s.contextProjectId = "p1";
+                for (const key of ["assetsPanel", "tokensPanel", "documentPanel",
+                                   "canvasPanel", "workPanel", "ownerPanel",
+                                   "lifePanel", "proposalsPanel"]) {
+                  d.elements[key].hidden = false;
+                }
+              };
+              let requests = 0;
+              window.fetch = async () => { requests += 1; return new Response(
+                JSON.stringify({ error: { message: "boom", code: "internal" } }),
+                { status: 500, headers: { "Content-Type": "application/json" } }
+              ); };
+              const event = { preventDefault() {} };
+              const calls = [
+                ["loadAssets", []],
+                ["loadCanvases", []],
+                ["loadProjectInstances", []],
+                ["loadCanvas", ["c1"]],
+                ["loadSnapshots", []],
+                ["loadOwnerRuns", []],
+                ["loadOwnerRun", ["r1"]],
+                ["loadOwnerConfirmations", []],
+                ["loadLifecycle", []],
+                ["loadArchiveOverview", []],
+                ["loadLifeReferences", []],
+                ["loadWorkRequests", []],
+                ["selectWorkRequest", ["r1"]],
+                ["loadTokenDocument", []],
+                ["loadTokenValidation", []],
+                ["loadTokenAffected", []],
+                ["loadTokenDiff", []],
+                ["loadDocument", []],
+                ["renderInstance", []],
+                ["createDocument", ["page"]],
+                ["createSnapshot", []],
+                ["runComparison", []],
+                ["canvasUndoRedo", ["undo"]],
+                ["projectArchive", [true]],
+                ["lifeVerb", ["delete", {}]],
+                ["loadBlobIntegrity", []],
+                ["createBackup", []],
+                ["restoreBackup", []],
+                ["proposeBaseline", [event]],
+                ["distillCandidate", [event]],
+                ["createWorkRequest", []],
+                ["createCanvas", [event]],
+              ];
+              const errors = [];
+              const observed = {};
+              const target = {
+                loadAssets: "assetsError", loadCanvases: "canvasError",
+                loadProjectInstances: "canvasError", loadCanvas: "canvasError",
+                loadSnapshots: "canvasError", loadOwnerRuns: "ownerError",
+                loadOwnerRun: "ownerError", loadOwnerConfirmations: "ownerError",
+                loadLifecycle: "lifeError", loadArchiveOverview: "lifeError",
+                loadLifeReferences: "lifeError", loadWorkRequests: "workError",
+                selectWorkRequest: "workError", loadTokenDocument: "tokensError",
+                loadTokenValidation: "tokensError", loadTokenAffected: "tokensError",
+                loadTokenDiff: "tokensError", loadDocument: "documentError",
+                renderInstance: "documentError", createDocument: "assetsError",
+                createSnapshot: "canvasError", runComparison: "canvasError",
+                canvasUndoRedo: "canvasError", projectArchive: "lifeError",
+                lifeVerb: "lifeError", loadBlobIntegrity: "settingsDiagnostics",
+                createBackup: "settingsError", restoreBackup: "settingsError",
+                proposeBaseline: "tokensError", distillCandidate: "documentError",
+                createWorkRequest: "workError", createCanvas: "canvasError",
+              };
+              for (const [name, args] of calls) {
+                setup();
+                const errorElement = d.elements[target[name]];
+                errorElement.textContent = "";
+                errorElement.hidden = true;
+                const before = requests;
+                if (name === "runComparison") {
+                  d.elements.compareLeft.replaceChildren(new Option("S1", "s1"));
+                  d.elements.compareRight.replaceChildren(new Option("S2", "s2"));
+                }
+                if (name === "restoreBackup") {
+                  d.elements.restorePath.value = "C:/backup";
+                  d.elements.restoreTarget.value = "C:/restore";
+                }
+                if (name === "proposeBaseline") {
+                  d.elements.tokensBaselinePath.value = "tokens.json";
+                }
+                if (name === "distillCandidate") {
+                  d.elements.distillNodes.value = "n1";
+                  d.elements.distillName.value = "Candidate";
+                }
+                if (name === "createWorkRequest") {
+                  d.elements.workTitle.value = "Title";
+                  d.elements.workGoal.value = "Goal";
+                }
+                if (name === "canvasUndoRedo") {
+                  s.canvasQueue = [{ kind: "board-rename", boardId: "b1", name: "x" }];
+                }
+                try {
+                  await d[name](...args);
+                  observed[name] = { requests: requests - before,
+                    visible: name === "loadBlobIntegrity" || !errorElement.hidden,
+                    text: errorElement.textContent };
+                } catch (error) {
+                  errors.push(name + ": " + error.message);
+                }
+              }
+              return { errors, observed };
+            }"""
+        )
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(len(result["observed"]), 32)
+        for name, observed in result["observed"].items():
+            with self.subTest(action=name):
+                self.assertEqual(observed["requests"], 1, observed)
+                self.assertTrue(observed["visible"], observed)
+                self.assertIn("boom", observed["text"], observed)
+
+    def test_load_canvas_and_token_diff_cover_stale_and_empty_paths(self) -> None:
+        self._install_fetch_control()
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              const s = d.state;
+              s.token = "test-token";
+              s.sessionFailed = false;
+              const p1 = { projectId: "p1", name: "P1", canonicalPath: "C:/p1",
+                grantScopes: ["read", "write"] };
+              const p2 = { ...p1, projectId: "p2" };
+              s.projects = [p1, p2];
+              const respondWhenReady = (control, index, status, payload) =>
+                new Promise((resolve, reject) => {
+                  let tries = 0;
+                  const tick = () => {
+                    if (control.queue.length > index) {
+                      control.respond(index, status, payload);
+                      resolve();
+                    } else if (++tries > 300) {
+                      reject(new Error("request " + index + " never started"));
+                    } else {
+                      setTimeout(tick, 10);
+                    }
+                  };
+                  tick();
+                });
+              const canvasResults = {};
+              const runCanvas = async (response, mutate) => {
+                const control = window.__controlFetch();
+                const label = response.label || "canvas";
+                try {
+                  const promise = d.loadCanvas("c2");
+                  if (mutate) mutate();
+                  await respondWhenReady(control, 0, response.status, response.body)
+                    .catch((error) => { throw new Error(label + ": " + error.message); });
+                  if (response.second) {
+                    await respondWhenReady(control, 1, 200, response.second)
+                      .catch((error) => { throw new Error(label + ": " + error.message); });
+                  }
+                  await promise;
+                  canvasResults[label] = {
+                    canvas: s.canvas && s.canvas.canvasId,
+                    board: s.canvasBoardId, requests: control.queue.length,
+                    error: d.elements.canvasError.hidden,
+                    text: d.elements.canvasError.textContent,
+                  };
+                } finally {
+                  control.restore();
+                }
+              };
+
+              s.canvasProject = p1;
+              s.canvas = null;
+              s.canvasDocument = null;
+              s.canvasQueue = [];
+              d.elements.canvasPanel.hidden = false;
+              await runCanvas({ label: "plain", status: 200, body: {
+                canvas: { canvasId: "c2", counter: 1 }, document: {}, history: {},
+              }, second: { snapshots: [] } });
+
+              s.canvasProject = p1;
+              s.canvas = null;
+              s.canvasDocument = null;
+              await runCanvas({ label: "with-old", status: 200, body: {
+                canvas: { canvasId: "c2", counter: 1 },
+                document: { boards: [{ id: "b1", nodes: [], flowEdges: [] }] }, history: {},
+              }, second: { snapshots: [] } });
+
+              s.canvasProject = p1;
+              s.canvas = null;
+              await runCanvas({ label: "error", status: 500, body: {
+                error: { message: "boom", code: "internal" },
+              } });
+
+              s.canvasProject = p1;
+              s.canvas = null;
+              await runCanvas({ label: "stale", status: 200, body: {
+                canvas: { canvasId: "c2", counter: 1 }, document: { boards: [] }, history: {},
+              } }, () => { s.canvasProject = p2; });
+              s.canvasProject = p1;
+
+              s.tokensProject = p1;
+              s.tokensAsset = { assetId: "t1", name: "tokens" };
+              d.elements.tokensPanel.hidden = false;
+              let control = window.__controlFetch();
+              let promise = d.loadTokenDiff();
+              await respondWhenReady(control, 0, 200, {
+                from: { revisionNumber: 1 }, to: { revisionNumber: 2 },
+                counts: { changed: 0, added: 0, removed: 0 },
+                changed: [], added: [], removed: [],
+              });
+              await promise;
+              control.restore();
+              const empty = d.elements.tokensDiff.textContent;
+
+              control = window.__controlFetch();
+              promise = d.loadTokenDiff();
+              await respondWhenReady(control, 0, 422, {
+                error: { message: "none", code: "invalid-input" },
+              });
+              await promise;
+              control.restore();
+              const missing = d.elements.tokensDiffCounts.textContent;
+
+              control = window.__controlFetch();
+              promise = d.loadTokenDiff();
+              s.tokensAsset = { assetId: "t2", name: "tokens2" };
+              d.elements.tokensDiff.textContent = "新目标保留内容";
+              await respondWhenReady(control, 0, 200, {
+                from: { revisionNumber: 1 }, to: { revisionNumber: 2 },
+                counts: { changed: 0, added: 0, removed: 0 },
+                changed: [], added: [], removed: [],
+              });
+              await promise;
+              control.restore();
+              const staleDiff = d.elements.tokensDiff.textContent;
+              s.tokensAsset = { assetId: "t1", name: "tokens" };
+
+              control = window.__controlFetch();
+              promise = d.loadTokenDiff();
+              await respondWhenReady(control, 0, 500, {
+                error: { message: "boom", code: "internal" },
+              });
+              await promise;
+              control.restore();
+              return { empty, missing, canvasResults, staleDiff,
+                diffError: d.elements.tokensError.textContent,
+                diffErrorHidden: d.elements.tokensError.hidden };
+            }"""
+        )
+        self.assertIn("没有差异", result["empty"])
+        self.assertIn("两个可比较", result["missing"])
+        canvases = result["canvasResults"]
+        self.assertEqual(canvases["plain"]["canvas"], "c2")
+        self.assertIsNone(canvases["plain"]["board"])
+        self.assertEqual(canvases["with-old"]["canvas"], "c2")
+        self.assertEqual(canvases["with-old"]["board"], "b1")
+        self.assertEqual(canvases["plain"]["requests"], 2)
+        self.assertEqual(canvases["with-old"]["requests"], 2)
+        self.assertIsNone(canvases["error"]["canvas"])
+        self.assertFalse(canvases["error"]["error"])
+        self.assertIn("boom", canvases["error"]["text"])
+        self.assertIsNone(canvases["stale"]["canvas"])
+        self.assertEqual(canvases["stale"]["requests"], 1)
+        self.assertEqual(result["staleDiff"], "新目标保留内容")
+        self.assertFalse(result["diffErrorHidden"])
+        self.assertIn("boom", result["diffError"])
+
+    def test_canvas_gesture_covers_box_and_resize_edges(self) -> None:
+        result = self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              const s = d.state;
+              s.canvasProject = { projectId: "p1", name: "P" };
+              s.canvas = { canvasId: "c1", counter: 1 };
+              s.canvasBoardId = "b1";
+              s.canvasSelection = [];
+              s.canvasDocument = { boards: [{ id: "b1", nodes: [
+                { id: "n1", type: "text", props: { text: "A" },
+                  layout: { x: 10, y: 10, width: 100, height: 50, z: 0 }, children: [] },
+                { id: "n2", type: "container", props: {},
+                  layout: { x: 200, y: 100, width: 200, height: 100, z: 1 }, children: [] },
+              ], flowEdges: [] }] };
+              d.elements.canvasStage.getBoundingClientRect = () => ({
+                left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600,
+              });
+              d.elements.canvasViewport.setPointerCapture = () => {};
+              const plain = document.createElement("div");
+              const nodeEl = document.createElement("div");
+              nodeEl.className = "canvas-node";
+              nodeEl.dataset.nodeId = "n1";
+              const resizeEl = document.createElement("div");
+              resizeEl.className = "canvas-node canvas-resize-handle";
+              resizeEl.dataset.nodeId = "n2";
+              const ev = (target, extra) => ({ button: 0, altKey: false, shiftKey: false,
+                metaKey: false, ctrlKey: false, clientX: 10, clientY: 10, pointerId: 1,
+                preventDefault() {}, target, ...extra });
+
+              // Box gesture ended before any overlay exists.
+              d.beginCanvasGesture(ev(plain, { altKey: false }));
+              d.endCanvasGesture({ shiftKey: false });
+
+              const noOverlay = [...s.canvasSelection];
+
+              // Tiny box stays under the three-pixel threshold.
+              d.beginCanvasGesture(ev(plain, { altKey: false }));
+              d.updateCanvasGesture({ clientX: 11, clientY: 11 });
+              d.endCanvasGesture({ shiftKey: false });
+
+              const tinyBox = [...s.canvasSelection];
+
+              // A normal box selects the enclosed node.
+              d.beginCanvasGesture(ev(plain, { altKey: false }));
+              d.updateCanvasGesture({ clientX: 200, clientY: 200 });
+              d.endCanvasGesture({ shiftKey: false });
+              const selected = [...d.state.canvasSelection];
+
+              // The board disappears before the box ends.
+              d.beginCanvasGesture(ev(plain, { altKey: false }));
+              d.updateCanvasGesture({ clientX: 200, clientY: 200 });
+              d.state.canvasDocument = null;
+              d.endCanvasGesture({ shiftKey: false });
+
+              // A move gesture with no board left.
+              d.state.canvasDocument = { boards: [{ id: "b1", nodes: [
+                { id: "n1", type: "text", props: { text: "A" },
+                  layout: { x: 10, y: 10, width: 100, height: 50, z: 0 }, children: [] },
+              ], flowEdges: [] }] };
+              d.beginCanvasGesture(ev(nodeEl, { clientX: 20, clientY: 20 }));
+              d.state.canvasDocument = null;
+              d.endCanvasGesture({ shiftKey: false });
+
+              // Resize without moving keeps the original dimensions.
+              d.state.canvasDocument = { boards: [{ id: "b1", nodes: [
+                { id: "n2", type: "container", props: {},
+                  layout: { x: 200, y: 100, width: 200, height: 100, z: 1 }, children: [] },
+              ], flowEdges: [] }] };
+              d.beginCanvasGesture(ev(resizeEl, { clientX: 300, clientY: 200 }));
+              d.endCanvasGesture({ shiftKey: false });
+
+              const unchangedSize = { ...s.canvasDocument.boards[0].nodes[0].layout };
+
+              // Resize after the node vanished.
+              d.beginCanvasGesture(ev(resizeEl, { clientX: 300, clientY: 200 }));
+              d.state.canvasDocument = { boards: [{ id: "b1", nodes: [], flowEdges: [] }] };
+              d.endCanvasGesture({ shiftKey: false });
+              return { selected, noOverlay, tinyBox, unchangedSize,
+                queue: s.canvasQueue, nodes: s.canvasDocument.boards[0].nodes,
+                overlay: Boolean(d.elements.canvasStage.querySelector(".canvas-box")) };
+            }"""
+        )
+        self.assertEqual(result["selected"], ["n1"])
+        self.assertEqual(result["noOverlay"], [])
+        self.assertEqual(result["tinyBox"], [])
+        self.assertEqual(result["unchangedSize"], {"x": 200, "y": 100, "width": 200, "height": 100, "z": 1})
+        self.assertEqual(result["queue"], [])
+        self.assertEqual(result["nodes"], [])
+        self.assertFalse(result["overlay"])
+
+    def test_upgrade_instance_covers_guard_and_race_paths(self) -> None:
+        self._install_fetch_control()
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              const s = d.state;
+              s.token = "test-token";
+              s.sessionFailed = false;
+              const p1 = { projectId: "p1", name: "P1", canonicalPath: "C:/p1",
+                grantScopes: ["read", "write"], connectionState: "connected" };
+              const node = { id: "n1", type: "instance", props: { instanceId: "i1" },
+                layout: { x: 0, y: 0, width: 10, height: 10, z: 0 }, children: [] };
+              const textNode = { id: "n2", type: "text", props: { text: "T" },
+                layout: { x: 0, y: 0, width: 10, height: 10, z: 0 }, children: [] };
+              const prep = () => {
+                s.canvasProject = p1;
+                s.canvas = { canvasId: "c1", counter: 1 };
+                s.canvasBoardId = "b1";
+                s.canvasSelection = ["n1"];
+                s.canvasInstances = new Map();
+                s.canvasDocument = { boards: [{ id: "b1", nodes: [node, textNode],
+                  flowEdges: [] }] };
+                d.elements.canvasPanel.hidden = false;
+              };
+              const respondWhenReady = (control, index, status, payload) =>
+                new Promise((resolve, reject) => {
+                  let tries = 0;
+                  const tick = () => {
+                    if (control.queue.length > index) {
+                      control.respond(index, status, payload);
+                      resolve();
+                    } else if (++tries > 300) {
+                      reject(new Error("request " + index + " never started"));
+                    } else {
+                      setTimeout(tick, 10);
+                    }
+                  };
+                  tick();
+                });
+              const run = async (responses, mutateBefore) => {
+                prep();
+                if (mutateBefore) mutateBefore();
+                const control = window.__controlFetch();
+                try {
+                  const promise = d.upgradeInstance();
+                  for (const [index, status, payload, mutate] of responses) {
+                    await respondWhenReady(control, index, status, payload);
+                    if (mutate) mutate();
+                  }
+                  await promise;
+                  return control.queue.map(({ input, init }) => ({
+                    url: String(input), method: (init && init.method) || "GET",
+                    body: init && init.body ? JSON.parse(init.body) : null,
+                  }));
+                } finally {
+                  control.restore();
+                }
+              };
+
+              let guardRequests = 0;
+              const originalFetch = window.fetch;
+              window.fetch = (...args) => { guardRequests += 1; return originalFetch(...args); };
+              prep();
+              s.canvasSelection = [];
+              await d.upgradeInstance();
+              prep();
+              s.canvasSelection = ["n2"];
+              await d.upgradeInstance();
+              prep();
+              s.canvasProject = null;
+              await d.upgradeInstance();
+
+              window.fetch = originalFetch;
+              const missing = await run([[0, 200, { instances: [] }]]);
+              const success = await run([
+                [0, 200, { instances: [{ instanceId: "i1", assetId: "a1", assetCounter: 1 }] }],
+                [1, 200, { result: { updatedInstanceIds: ["i1"] } }],
+                [2, 200, { instances: [] }],
+              ]);
+              await new Promise((resolve) => setTimeout(resolve, 30));
+              const successText = d.elements.live.textContent;
+              const failure = await run([
+                [0, 200, { instances: [{ instanceId: "i1", assetId: "a1", assetCounter: 1 }] }],
+                [1, 500, { error: { message: "boom", code: "internal" } }],
+              ]);
+              const errorText = d.elements.canvasError.textContent;
+              const stale = await run([
+                [0, 200, { instances: [{ instanceId: "i1", assetId: "a1", assetCounter: 1 }] },
+                  () => { s.canvasProject = { ...p1, projectId: "p2" }; }],
+              ]);
+              return { successText, errorText, guardRequests, missing, success, failure, stale };
+            }"""
+        )
+        self.assertIn("实例已升级", result["successText"])
+        self.assertIn("boom", result["errorText"])
+        self.assertEqual(result["guardRequests"], 0)
+        for key, methods in {"missing": ["GET"], "success": ["GET", "POST", "GET"], "failure": ["GET", "POST"], "stale": ["GET"]}.items():
+            self.assertEqual([request["method"] for request in result[key]], methods, key)
+        self.assertEqual(result["success"][1]["body"]["instanceIds"], ["i1"])
+        self.assertEqual(result["success"][1]["body"]["operation"]["expectedCounter"], 1)
+
+    def test_set_current_project_covers_changed_and_error_paths(self) -> None:
+        self._install_fetch_control()
+        page_errors: list[str] = []
+        self.page.on("pageerror", lambda error: page_errors.append(str(error)))
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              const s = d.state;
+              s.token = "test-token";
+              s.sessionFailed = false;
+              const p1 = { projectId: "p1", name: "P1", canonicalPath: "C:/p1",
+                grantScopes: ["read", "write"], counter: 1, connectionState: "connected" };
+              const p2 = { ...p1, projectId: "p2", name: "P2", canonicalPath: "C:/p2" };
+              const reset = () => {
+                s.projects = [p1, p2];
+                s.currentProjectId = null;
+                s.serverCurrentProjectId = null;
+                s.navigationBlocked = false;
+                s.canvas = null;
+                s.canvasProject = null;
+                s.canvasQueue = [];
+                s.canvasSaveState = "idle";
+                s.canvasInFlight = null;
+                s.retainedCanvasDraft = null;
+                s.sessionFailed = false;
+              };
+              const respondWhenReady = (control, index, status, payload) =>
+                new Promise((resolve, reject) => {
+                  let tries = 0;
+                  const tick = () => {
+                    if (control.queue.length > index) {
+                      control.respond(index, status, payload);
+                      resolve();
+                    } else if (++tries > 300) {
+                      reject(new Error("request " + index + " never started"));
+                    } else {
+                      setTimeout(tick, 10);
+                    }
+                  };
+                  tick();
+                });
+              const run = async (project, response, mutate) => {
+                const control = window.__controlFetch();
+                try {
+                  const promise = d.setCurrentProject(project);
+                  if (mutate) mutate();
+                  await respondWhenReady(control, 0, response.status, response.body);
+                  if (response.second) {
+                    await respondWhenReady(control, 1, response.secondStatus || 200, response.second);
+                  }
+                  return await Promise.race([
+                    promise,
+                    new Promise((_, reject) => setTimeout(
+                      () => reject(new Error("setCurrentProject timeout")), 3000)),
+                  ]);
+                } catch (error) {
+                  throw new Error(
+                    "setCurrentProject " + project.projectId + ":" + response.status +
+                    ": " + error.message
+                  );
+                } finally {
+                  control.restore();
+                }
+              };
+
+              reset();
+              const success = await run(p1, { status: 200, body: {} });
+
+              reset();
+              s.currentProjectId = "p1";
+              s.serverCurrentProjectId = "p1";
+              const unchanged = await run(p1, { status: 200, body: {
+                projects: [p1, p2], currentProjectId: "p1",
+              } });
+
+              reset();
+              const cleared = await run(p1, { status: 200, body: {
+                projects: [], currentProjectId: null,
+              } });
+
+              reset();
+              s.currentProjectId = "p1";
+              s.serverCurrentProjectId = "p1";
+              s.canvasProject = p1;
+              s.canvas = { canvasId: "c1" };
+              s.canvasQueue = [{}];
+              s.canvasSaveState = "failed";
+              const blocked = await run(p1, { status: 200, body: {} });
+
+              reset();
+              const conflict = await run(p2, { status: 409, body: {
+                error: { message: "conflict", code: "conflict" },
+              }, second: { projects: [p1, p2], currentProjectId: "p2" } });
+
+              reset();
+              const unauthorized = await run(p2, { status: 401, body: {
+                error: { message: "expired", code: "unauthorized" },
+              }, second: { error: { message: "expired", code: "unauthorized" } },
+                secondStatus: 401 });
+
+              return { success, unchanged, cleared, blocked, conflict, unauthorized };
+            }"""
+        )
+        self.assertIs(result["success"], True)
+        self.assertIs(result["unchanged"], True)
+        self.assertIs(result["cleared"], False)
+        self.assertIs(result["blocked"], False)
+        self.assertIs(result["conflict"], False)
+        self.assertIs(result["unauthorized"], False)
+        self.assertEqual(page_errors, [])
+
+    def test_loaders_cover_empty_payloads_and_stale_tokens(self) -> None:
+        self._install_fetch_control()
+        page_errors: list[str] = []
+        self.page.on("pageerror", lambda error: page_errors.append(str(error)))
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              const s = d.state;
+              s.token = "test-token";
+              s.sessionFailed = false;
+              const project = { projectId: "p1", name: "P", canonicalPath: "C:/work",
+                grantScopes: ["read", "write"], connectionState: "connected" };
+              const errors = [];
+              const observed = {};
+              const respondWhenReady = (control, index, status, payload) =>
+                new Promise((resolve, reject) => {
+                  let tries = 0;
+                  const tick = () => {
+                    if (control.queue.length > index) {
+                      control.respond(index, status, payload);
+                      resolve();
+                    } else if (++tries > 300) {
+                      reject(new Error("request " + index + " never started"));
+                    } else {
+                      setTimeout(tick, 10);
+                    }
+                  };
+                  tick();
+                });
+              const run = async (name, setup, respond, mutate) => {
+                setup();
+                const control = window.__controlFetch();
+                try {
+                  const promise = d[name]();
+                  if (mutate) mutate();
+                  await respond(control);
+                  await Promise.race([
+                    promise,
+                    new Promise((_, reject) => setTimeout(
+                      () => reject(new Error("timeout")), 3000)),
+                  ]);
+                  return control.queue.length;
+                } catch (error) {
+                  errors.push(name + ": " + error.message);
+                  return control.queue.length;
+                } finally {
+                  control.restore();
+                }
+              };
+
+              await run("loadProposals", () => {
+                s.proposalsProject = project;
+                d.elements.proposalsPanel.hidden = false;
+              }, (control) => control.respond(0, 200, {}));
+
+              observed.proposalsEmpty = !d.elements.proposalsEmpty.hidden;
+              observed.proposals = [...s.proposals];
+              const staleRequests = await run("loadProposals", () => {
+                s.proposalsProject = project;
+                d.elements.proposalsPanel.hidden = false;
+              }, (control) => {
+                control.respond(0, 200, { proposals: [{ proposalId: "pr1" }] });
+              }, () => { s.proposalsProject = { ...project, projectId: "p2" }; });
+              if (staleRequests !== 1) {
+                errors.push("stale loadProposals issued " + staleRequests + " requests");
+              }
+              observed.staleProposals = [...s.proposals];
+              observed.staleRequests = staleRequests;
+              s.proposalsProject = project;
+
+              await run("loadTokenDocument", () => {
+                s.tokensProject = project;
+                s.tokensAsset = { assetId: "t1", name: "tokens" };
+                d.elements.tokensPanel.hidden = false;
+              }, (control) => control.respond(0, 200, { source: { revisionNumber: 2 } }));
+
+              observed.tokenStatus = d.elements.tokensStatus.textContent;
+              observed.themeCount = d.elements.tokensTheme.options.length;
+              await run("loadTokenAffected", () => {
+                s.tokensProject = project;
+                s.tokensAsset = { assetId: "t1", name: "tokens" };
+                d.elements.tokensPanel.hidden = false;
+              }, (control) => control.respond(0, 200, { note: "", components: [], instances: [] }));
+
+              observed.affected = d.elements.tokensAffected.textContent;
+              await run("loadDocument", () => {
+                s.documentProject = project;
+                s.documentAsset = { assetId: "a1", kind: "page", name: "p" };
+                d.elements.documentPanel.hidden = false;
+              }, (control) => control.respond(0, 200, { source: { revisionNumber: 1 } }));
+
+              observed.malformedDocument = {
+                status: d.elements.documentStatus.textContent,
+                errorHidden: d.elements.documentError.hidden,
+                errorText: d.elements.documentError.textContent,
+              };
+              await run("loadDocument", () => {}, (control) => control.respond(0, 200, {
+                layout: { nodes: [] }, validation: { valid: true, errors: [] },
+                source: { revisionNumber: 1 },
+              }));
+              observed.documentStatus = d.elements.documentStatus.textContent;
+              await run("loadOwnerRuns", () => {
+                s.ownerProject = project;
+                d.elements.ownerPanel.hidden = false;
+              }, async (control) => {
+                control.respond(0, 200, {
+                  runs: [
+                    { runId: "r1", state: "unknown", reason: "" },
+                    { runId: "r2", state: "ready", owner: "o", criteria: "c" },
+                  ],
+                });
+                await respondWhenReady(control, 1, 200, {
+                  runId: "r2", owner: "o", criteria: [], evidence: [],
+                  findings: [], verdictSource: "x",
+                });
+              });
+
+              observed.ownerOptions = [...d.elements.ownerRun.options].map((o) => ({value: o.value, disabled: o.disabled}));
+              observed.ownerSelected = d.elements.ownerRun.value;
+              observed.ownerNote = d.elements.ownerRunNote.textContent;
+              await run("loadCanvas", () => {
+                s.canvasProject = project;
+                s.canvas = { canvasId: "old" };
+                s.canvasDocument = null;
+                d.elements.canvasPanel.hidden = false;
+              }, (control) => control.respond(0, 200, { document: { boards: [] } }),
+                () => { s.sessionFailed = true; });
+              observed.terminalCanvas = s.canvas && s.canvas.canvasId;
+              observed.terminalDocument = s.canvasDocument;
+              s.sessionFailed = false;
+              s.canvas = null;
+
+              await run("loadTokenDocument", () => {
+                s.tokensProject = project;
+                s.tokensAsset = { assetId: "t1", name: "tokens" };
+                d.elements.tokensPanel.hidden = false;
+              }, (control) => {
+                d.elements.tokensDocument.value = "新令牌内容";
+                control.respond(0, 200, {});
+                s.tokensAsset = { assetId: "t2", name: "tokens2" };
+              });
+              observed.staleTokenText = d.elements.tokensDocument.value;
+              return { errors, observed };
+            }"""
+        )
+        self.assertEqual(result["errors"], [])
+        observed = result["observed"]
+        self.assertTrue(observed["proposalsEmpty"])
+        self.assertEqual(observed["proposals"], [])
+        self.assertEqual(observed["staleProposals"], [])
+        self.assertEqual(observed["staleRequests"], 1)
+        self.assertIn("编辑器内容来自草稿", observed["tokenStatus"])
+        self.assertEqual(observed["themeCount"], 1)
+        self.assertIn("没有已登记的引用", observed["affected"])
+        self.assertFalse(observed["malformedDocument"]["errorHidden"])
+        self.assertEqual(observed["malformedDocument"]["status"], "")
+        self.assertIn("读取文档失败", observed["malformedDocument"]["errorText"])
+        self.assertIn("unknown", observed["malformedDocument"]["errorText"])
+        self.assertIn("文档来自草稿", observed["documentStatus"])
+        self.assertEqual(observed["ownerOptions"], [{"value": "r1", "disabled": True}, {"value": "r2", "disabled": False}])
+        self.assertEqual(observed["ownerSelected"], "r2")
+        self.assertIn("工作台不重新裁决", observed["ownerNote"])
+        self.assertEqual(observed["terminalCanvas"], "old")
+        self.assertIsNone(observed["terminalDocument"])
+        self.assertEqual(observed["staleTokenText"], "新令牌内容")
+        self.assertEqual(page_errors, [])
+
+    def test_render_instance_covers_empty_declarations_and_failure(self) -> None:
+        self._install_fetch_control()
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              const s = d.state;
+              s.token = "test-token";
+              s.sessionFailed = false;
+              const project = { projectId: "p1", name: "P", canonicalPath: "C:/work",
+                grantScopes: ["read", "write"] };
+              s.documentProject = project;
+              s.documentAsset = { assetId: "a1", kind: "component", name: "c" };
+              s.documentBuffer = null;
+              d.elements.documentPanel.hidden = false;
+              d.elements.instanceParams.value = "";
+
+              let control = window.__controlFetch();
+              let promise = d.renderInstance();
+              control.respond(0, 200, {
+                declared: { variants: [], states: [], slots: [] },
+                unsetParams: ["size"],
+                limitations: "限制",
+                previewUrl: "about:blank",
+              });
+              await promise;
+              control.restore();
+              const note = d.elements.instanceNote.textContent;
+              const variants = d.elements.instanceVariants.textContent;
+
+              control = window.__controlFetch();
+              promise = d.renderInstance();
+              control.respond(0, 500, { error: { message: "boom", code: "internal" } });
+              await promise;
+              control.restore();
+              const errorHidden = d.elements.documentError.hidden;
+              const errorText = d.elements.documentError.textContent;
+              return { note, variants, errorHidden, errorText };
+            }"""
+        )
+        self.assertIn("size", result["note"])
+        self.assertEqual(result["variants"], "未声明")
+        self.assertFalse(result["errorHidden"])
+        self.assertIn("boom", result["errorText"])
+
+    def test_work_verb_covers_detail_fallbacks_and_action_failures(self) -> None:
+        self._install_fetch_control()
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              const s = d.state;
+              s.token = "test-token";
+              s.sessionFailed = false;
+              const project = { projectId: "p1", name: "P", canonicalPath: "C:/work",
+                grantScopes: ["read", "write"] };
+              const request = { requestId: "req1", counter: 1, title: "T",
+                state: "waiting-for-agent", targetStack: "static-html",
+                contextDigest: "sha256:digest" };
+              const setup = () => {
+                s.workProject = project;
+                s.workRequests = [request];
+                s.workSelectedId = "req1";
+                d.elements.workPanel.hidden = false;
+              };
+              const errors = [];
+              const callWith = async (responses, mutateAfterStart) => {
+                setup();
+                const control = window.__controlFetch();
+                try {
+                  const promise = d.workVerb("consent", { digest: "sha256:digest" });
+                  if (mutateAfterStart) mutateAfterStart();
+                  const respondNext = (index, status, payload) => new Promise((resolve, reject) => {
+                    let tries = 0;
+                    const tick = () => {
+                      if (control.queue.length > index) {
+                        control.respond(index, status, payload);
+                        resolve();
+                      } else if (++tries > 300) {
+                        reject(new Error("request " + index + " never started"));
+                      } else {
+                        setTimeout(tick, 10);
+                      }
+                    };
+                    tick();
+                  });
+                  for (const [index, status, payload] of responses) {
+                    await respondNext(index, status, payload);
+                  }
+                  await promise;
+                  return control.queue.map(({ input, init }) => ({
+                    url: String(input), method: (init && init.method) || "GET",
+                    body: init && init.body ? JSON.parse(init.body) : null,
+                  }));
+                } catch (error) {
+                  errors.push(error.message);
+                } finally {
+                  control.restore();
+                }
+              };
+
+              // Detail has no request row; action succeeds and the list reloads.
+              const succeededRequests = await callWith([
+                [0, 200, {}],
+                [1, 200, { result: { counter: 2 } }],
+                [2, 200, { requests: [] }],
+              ]);
+              await new Promise((resolve) => setTimeout(resolve, 30));
+              const success = d.elements.live.textContent;
+
+              // Detail fails with a non-session error; the rendered counter is used.
+              const failedRequests = await callWith([
+                [0, 500, { error: { message: "detail", code: "internal" } }],
+                [1, 500, { error: { message: "action", code: "internal" } }],
+              ]);
+              const failure = d.elements.workError.textContent;
+
+              // Detail resolves after the selected project changed.
+              const staleRequests = await callWith([[0, 200, { request }]], () => {
+                s.workProject = { ...project, projectId: "p2" };
+              });
+              s.workProject = project;
+              s.workRequests = [request];
+              s.workSelectedId = "req1";
+              return { success, failure, errors, succeededRequests, failedRequests, staleRequests };
+            }"""
+        )
+        self.assertEqual(result["errors"], [])
+        self.assertIn("已提交 consent", result["success"])
+        self.assertIn("action", result["failure"])
+        self.assertEqual([r["method"] for r in result["succeededRequests"]], ["GET", "POST", "GET"])
+        self.assertEqual([r["method"] for r in result["failedRequests"]], ["GET", "POST"])
+        self.assertEqual([r["method"] for r in result["staleRequests"]], ["GET"])
+        self.assertEqual(result["failedRequests"][1]["body"]["operation"]["expectedCounter"], 1)
+
+    def test_project_scoped_actions_are_noops_without_a_selected_project(self) -> None:
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              const s = d.state;
+              for (const key of ["proposalsProject", "assetsProject", "tokensProject",
+                                 "documentProject", "canvasProject", "workProject",
+                                 "ownerProject", "lifeProject"]) {
+                s[key] = null;
+              }
+              s.assets = [];
+              s.selectedAsset = null;
+              s.tokensAsset = null;
+              s.documentAsset = null;
+              s.canvas = null;
+              s.canvasDocument = null;
+              s.canvasQueue = [];
+              s.canvasInFlight = null;
+              s.canvasSelection = [];
+              s.context = null;
+              s.workSelectedId = null;
+              s.workRequests = [];
+              s.lifeSelected = null;
+              s.sessionFailed = false;
+              const event = { preventDefault() {} };
+              const calls = [
+                ["loadProposals", []],
+                ["applyProposal", [{ digest: "sha256:x", changes: [] }]],
+                ["recoverProposal", [{ proposalId: "p1" }, "rollback"]],
+                ["revertProposal", [{ proposalId: "p1" }]],
+                ["rejectProposal", [{ proposalId: "p1" }]],
+                ["sendReject", [null, null]],
+                ["loadAssets", []],
+                ["selectAsset", ["a1"]],
+                ["refreshAssetCounter", []],
+                ["showAssetPreview", ["static"]],
+                ["enableDynamicPreview", []],
+                ["openDocument", [null]],
+                ["loadDocument", []],
+                ["saveDocument", []],
+                ["publishDocument", []],
+                ["renderInstance", []],
+                ["createDocument", ["page"]],
+                ["openDesignSystem", []],
+                ["loadTokenDocument", []],
+                ["loadTokenValidation", []],
+                ["loadTokenAffected", []],
+                ["saveTokenDraft", []],
+                ["publishTokens", []],
+                ["renderTokenPreview", []],
+                ["loadTokenDiff", []],
+                ["proposeNotes", [event]],
+                ["loadCanvases", []],
+                ["loadCanvas", ["c1"]],
+                ["loadProjectInstances", []],
+                ["addBoard", []],
+                ["forkCanvas", []],
+                ["showCanvasSnapshot", []],
+                ["placeAssetOnCanvas", [null, null]],
+                ["loadSnapshots", []],
+                ["createSnapshot", []],
+                ["runComparison", []],
+                ["buildContext", []],
+                ["confirmContext", []],
+                ["loadWorkRequests", []],
+                ["selectWorkRequest", ["r1"]],
+                ["createWorkRequest", []],
+                ["workVerb", ["consent", {}]],
+                ["consentWork", []],
+                ["copyHandoff", []],
+                ["loadOwnerRuns", []],
+                ["loadOwnerRun", []],
+                ["confirmOwnerObject", ["r1", "object", "o1", "sha256:x"]],
+                ["backflowOwnerObject", ["r1", "object", "o1"]],
+                ["loadOwnerConfirmations", []],
+                ["loadLifecycle", []],
+                ["loadArchiveOverview", []],
+                ["lifeVerb", ["delete", {}]],
+                ["loadLifeReferences", []],
+                ["hardDeleteLifeAsset", []],
+                ["projectArchive", [true]],
+                ["verifyBackup", []],
+                ["restoreBackup", []],
+                ["canvasUndoRedo", ["undo"]],
+                ["renderCanvas", []],
+                ["fitCanvasView", []],
+                ["updateCanvasGesture", [{}]],
+                ["endCanvasGesture", [{}]],
+                ["moveSelectionBy", [1, 1]],
+                ["deleteSelection", []],
+                ["duplicateSelection", []],
+                ["groupSelection", []],
+                ["alignSelection", ["left"]],
+                ["layerSelection", ["up"]],
+                ["canvasKeydown", [{ key: "ArrowLeft", target: null, shiftKey: false }]],
+                ["resizeBoard", [1, 1]],
+                ["addFlowEdge", []],
+                ["deleteFlowEdge", []],
+                ["renderScheme", []],
+                ["saveScheme", []],
+                ["deriveScheme", []],
+                ["renderFlows", []],
+                ["renderLifeList", []],
+                ["onRegister", [event]],
+              ];
+              const errors = [];
+              let fetchCalls = 0;
+              const originalFetch = window.fetch;
+              window.fetch = (...args) => {
+                fetchCalls += 1;
+                return originalFetch(...args);
+              };
+              for (const [name, args] of calls) {
+                try {
+                  await d[name](...args);
+                } catch (error) {
+                  errors.push(name + ": " + error.message);
+                }
+              }
+              return { errors, fetchCalls };
+            }"""
+        )
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["fetchCalls"], 0)
+
+    def test_partial_contexts_hit_second_guard_operands(self) -> None:
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              const s = d.state;
+              const project = { projectId: "p1", name: "P", canonicalPath: "C:/work",
+                grantScopes: ["read", "write"], connectionState: "connected" };
+              const reset = () => {
+                for (const key of ["proposalsProject", "assetsProject", "tokensProject",
+                                   "documentProject", "canvasProject", "workProject",
+                                   "ownerProject", "lifeProject"]) {
+                  s[key] = null;
+                }
+                s.assets = [];
+                s.selectedAsset = null;
+                s.tokensAsset = null;
+                s.tokensBuffer = null;
+                s.documentAsset = null;
+                s.documentBuffer = null;
+                s.canvas = null;
+                s.canvasDocument = null;
+                s.canvasQueue = [];
+                s.canvasInFlight = null;
+                s.canvasSelection = [];
+                s.context = null;
+                s.workSelectedId = null;
+                s.workRequests = [];
+                s.lifeSelected = null;
+                s.sessionFailed = false;
+              };
+              const errors = [];
+              const requests = [];
+              const originalFetch = window.fetch;
+              window.fetch = (...args) => { requests.push(String(args[0])); return originalFetch(...args); };
+              const call = async (name, args = []) => {
+                try {
+                  await d[name](...args);
+                } catch (error) {
+                  errors.push(name + ": " + error.message);
+                }
+              };
+              reset();
+              s.assetsProject = project;
+              await call("showAssetPreview", ["static"]);
+              await call("enableDynamicPreview");
+              await call("openDocument", [null]);
+
+              reset();
+              s.tokensProject = project;
+              for (const name of ["loadTokenDocument", "loadTokenValidation",
+                                  "loadTokenAffected", "saveTokenDraft",
+                                  "publishTokens", "renderTokenPreview",
+                                  "loadTokenDiff"]) {
+                await call(name);
+              }
+
+              reset();
+              s.documentProject = project;
+              for (const name of ["loadDocument", "saveDocument", "publishDocument",
+                                  "renderInstance"]) {
+                await call(name);
+              }
+
+              reset();
+              s.documentProject = project;
+              s.documentAsset = { assetId: "a1", kind: "page", name: "p" };
+              s.documentBuffer = null;
+              await call("saveDocument");
+              await call("publishDocument");
+              d.elements.instanceParams.value = "{bad json";
+              await call("renderInstance");
+              const invalidJson = d.elements.instanceNote.textContent;
+              const invalidFrameHidden = d.elements.instanceFrame.hidden;
+              d.elements.instanceParams.value = "";
+
+              reset();
+              s.tokensProject = project;
+              s.tokensAsset = { assetId: "t1", name: "tokens" };
+              s.tokensBuffer = null;
+              await call("saveTokenDraft");
+              await call("publishTokens");
+
+              reset();
+              s.canvasProject = project;
+              for (const name of ["addBoard", "forkCanvas", "showCanvasSnapshot",
+                                  "loadSnapshots", "createSnapshot", "runComparison",
+                                  "buildContext", "confirmContext", "canvasUndoRedo"]) {
+                await call(name, name === "canvasUndoRedo" ? ["undo"] : []);
+              }
+
+              reset();
+              s.canvas = { canvasId: "c1" };
+              for (const name of ["addBoard", "forkCanvas", "showCanvasSnapshot",
+                                  "loadSnapshots", "createSnapshot", "runComparison",
+                                  "buildContext", "confirmContext", "canvasUndoRedo"]) {
+                await call(name, name === "canvasUndoRedo" ? ["undo"] : []);
+              }
+
+              reset();
+              s.workProject = project;
+              s.workRequests = [];
+              s.workSelectedId = null;
+              await call("workVerb", ["consent", {}]);
+              await call("consentWork");
+              await call("copyHandoff");
+
+              reset();
+              s.ownerProject = project;
+              await call("confirmOwnerObject", ["r1", "object", "o1", null]);
+
+              reset();
+              s.lifeProject = project;
+              s.lifeSelected = null;
+              await call("lifeVerb", ["delete", {}]);
+              window.fetch = originalFetch;
+              return { errors, requests, invalidJson, invalidFrameHidden };
+            }"""
+        )
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["requests"], [])
+        self.assertIn("参数不是合法 JSON", result["invalidJson"])
+        self.assertTrue(result["invalidFrameHidden"])
+
+    def test_render_work_detail_covers_optional_status_fields(self) -> None:
+        result = self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              d.renderWorkDetail(null);
+              const request = {
+                title: "复核",
+                state: "waiting-for-agent",
+                applied: true,
+                verified: true,
+                capabilityId: "cap-1",
+                contextSelectionId: "ctx-1",
+                contextDigest: "sha256:0123456789abcdef",
+                contextStillConfirmed: true,
+                expiresAt: "2026-12-04T06:40:51",
+                plan: { reuse: [], adapt: [], new: [] },
+                allowedActions: ["consent"],
+                handoffCommand: "",
+                attempt: {
+                  sequence: 2,
+                  state: "failed",
+                  leaseExpiresAt: "2026-12-04T07:00:00",
+                  progress: null,
+                  result: {
+                    summary: "完成",
+                    targetStack: "static-html",
+                    changes: [{ operation: "modify", path: "index.html" }],
+                    dependencies: [{ name: "dep", path: "dep.js" }],
+                    artifacts: [{ path: "out.html", hash: "" }],
+                    entrypoints: {},
+                    runReceipt: { command: "", exitCode: 0 },
+                  },
+                },
+              };
+              const withAttempt = {
+                ...request,
+                attempts: undefined,
+                attempt: { sequence: 1, state: "running", leaseExpiresAt: "", progress: { step: 1 } },
+              };
+              d.renderWorkDetail(withAttempt);
+              const progressText = d.elements.workAttempt.textContent;
+              d.renderWorkDetail(request);
+              return {
+                hidden: d.elements.workDetail.hidden,
+                stateText: d.elements.workDetailState.textContent,
+                contextText: d.elements.workDetailContext.textContent,
+                expiry: d.elements.workDetailExpiry.textContent,
+                attempt: progressText,
+                result: d.elements.workResult.textContent,
+                rows: [...d.elements.workResultList.children].map((row) => row.textContent),
+              };
+            }"""
+        )
+        self.assertFalse(result["hidden"])
+        self.assertIn("已应用", result["stateText"])
+        self.assertIn("已验证", result["stateText"])
+        self.assertIn("仍为已确认", result["contextText"])
+        self.assertNotEqual(result["expiry"], "不过期")
+        self.assertIn('{"step":1}', result["attempt"])
+        self.assertIn("完成", result["result"])
+        self.assertIn("运行回执", "\n".join(result["rows"]))
+
+    def test_format_local_time_and_scope_helpers_cover_empty_values(self) -> None:
+        result = self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              return {
+                empty: d.formatLocalTime(null),
+                zero: d.formatLocalTime(0),
+                scopeNull: d.sameReadScope(null, null),
+                currentNull: d.panelReadIsCurrent(null),
+                writableNull: d.canvasProjectWritable(null),
+              };
+            }"""
+        )
+        self.assertEqual(result["empty"], "—")
+        self.assertEqual(result["zero"], "—")
+        self.assertFalse(result["scopeNull"])
+        self.assertFalse(result["currentNull"])
+        self.assertFalse(result["writableNull"])
+
+    def test_apply_and_recover_cancel_paths_announce_without_writing(self) -> None:
+        self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              window.__cancelRequests = [];
+              const originalFetch = window.fetch;
+              window.fetch = (...args) => { window.__cancelRequests.push(String(args[0])); return originalFetch(...args); };
+              d.state.proposalsProject = { projectId: "p1", name: "P",
+                canonicalPath: "C:/work", grantScopes: ["read", "write"] };
+              window.__apply = d.applyProposal({ proposalId: "pr1",
+                digest: "sha256:digest", changes: [{ path: "index.html" }] });
+            }"""
+        )
+        expect(self.page.locator("#dpb-dialog")).to_be_visible()
+        self.page.locator(".dialog-cancel").click()
+        self.page.evaluate("async () => await window.__apply")
+        self.page.wait_for_timeout(50)
+        self.assertIn(
+            "已取消应用",
+            self.page.evaluate("() => window.__dpb.elements.live.textContent"),
+        )
+
+        self.page.evaluate(
+            """() => {
+              const d = window.__dpb;
+              window.__recover = d.recoverProposal({ proposalId: "pr1" }, "rollback");
+            }"""
+        )
+        expect(self.page.locator("#dpb-dialog")).to_be_visible()
+        self.page.locator(".dialog-cancel").click()
+        self.page.evaluate("async () => await window.__recover")
+        self.page.wait_for_timeout(50)
+        self.assertIn(
+            "已取消恢复",
+            self.page.evaluate("() => window.__dpb.elements.live.textContent"),
+        )
+        self.assertEqual(self.page.evaluate("() => window.__cancelRequests"), [])
+
+    def test_create_work_request_reports_missing_context_and_fields(self) -> None:
+        result = self.page.evaluate(
+            """async () => {
+              const d = window.__dpb;
+              const project = { projectId: "p1", name: "P", canonicalPath: "C:/work",
+                grantScopes: ["read", "write"] };
+              d.state.workProject = project;
+              d.state.context = null;
+              d.state.contextProjectId = null;
+              d.state.workRequests = [];
+              d.elements.workTitle.value = "";
+              d.elements.workGoal.value = "";
+              await d.createWorkRequest();
+              const missingContext = {
+                errorHidden: d.elements.workError.hidden,
+                errorText: d.elements.workError.textContent,
+              };
+              d.state.context = { contextSelectionId: "ctx-1" };
+              d.state.contextProjectId = "p1";
+              await d.createWorkRequest();
+              await new Promise((resolve) => setTimeout(resolve, 30));
+              return {
+                missingContext,
+                announce: d.elements.live.textContent,
+              };
+            }"""
+        )
+        self.page.wait_for_timeout(50)
+        self.assertFalse(result["missingContext"]["errorHidden"])
+        self.assertIn("上下文", result["missingContext"]["errorText"])
+        self.assertIn("标题", result["announce"])
 
 
 if __name__ == "__main__":  # pragma: no cover - manual run
