@@ -160,6 +160,18 @@ class BackupCreateTest(BackupTestCase):
         self.assertEqual(report["schemaVersion"], SCHEMA_VERSION)
         self.assertEqual(report["blobCount"], result["blobCount"])
 
+    def test_a_repeated_create_operation_replays_the_first_archive(self) -> None:
+        operation = self.operation({"action": "create"})
+        first = self.backup.create(
+            destination=str(self.base / "first.dpwb.zip"), operation=operation
+        )
+        second = self.backup.create(
+            destination=str(self.base / "second.dpwb.zip"), operation=operation
+        )
+        self.assertTrue(second["replayed"])
+        self.assertEqual(second["result"]["backupId"], first["result"]["backupId"])
+        self.assertFalse((self.base / "second.dpwb.zip").exists())
+
 
 class BackupDestinationTest(BackupTestCase):
     """A backup is written where it is asked, never over live data, and an
@@ -232,6 +244,33 @@ class BackupDestinationTest(BackupTestCase):
         self.assertTrue(path.is_file())
         self.assertEqual(path.parent, self.data_dir.root / "backups")
 
+    def test_a_non_boolean_overwrite_is_refused(self) -> None:
+        with self.assertRaises(WorkbenchError) as caught:
+            self.backup.create(
+                destination=str(self.base / "backup.dpwb.zip"),
+                overwrite=1,
+                operation=self.operation({"action": "create"}),
+            )
+        self.assertEqual(caught.exception.code, INVALID_INPUT)
+        self.assertFalse((self.base / "backup.dpwb.zip").exists())
+
+    def test_a_destination_must_be_a_string_path(self) -> None:
+        with self.assertRaises(WorkbenchError) as caught:
+            self.backup.create(
+                destination=123,
+                operation=self.operation({"action": "create"}),
+            )
+        self.assertEqual(caught.exception.code, INVALID_INPUT)
+
+    def test_a_relative_destination_is_refused(self) -> None:
+        with self.assertRaises(WorkbenchError) as caught:
+            self.backup.create(
+                destination="relative-backup.dpwb.zip",
+                operation=self.operation({"action": "create"}),
+            )
+        self.assertEqual(caught.exception.code, INVALID_INPUT)
+        self.assertFalse((Path.cwd() / "relative-backup.dpwb.zip").exists())
+
 
 class VerifyRejectionTest(BackupTestCase):
     def _tamper(self, mutate) -> Path:
@@ -300,6 +339,62 @@ class VerifyRejectionTest(BackupTestCase):
             self.backup.verify(str(self.base / "missing.zip"))
         self.assertEqual(caught.exception.code, INVALID_TARGET)
 
+    def test_an_archive_path_must_be_a_non_empty_string(self) -> None:
+        for candidate in (123, ""):
+            with self.subTest(candidate=candidate):
+                with self.assertRaises(WorkbenchError) as caught:
+                    self.backup.verify(candidate)
+                self.assertEqual(caught.exception.code, INVALID_INPUT)
+
+    def test_a_manifest_entry_without_its_blob_is_rejected(self) -> None:
+        def mutate(data: dict) -> None:
+            blob_name = next(name for name in data if name.startswith(BLOB_PREFIX))
+            del data[blob_name]
+
+        with self.assertRaises(WorkbenchError) as caught:
+            self.backup.verify(str(self._tamper(mutate)))
+        self.assertEqual(caught.exception.code, CORRUPT_CONTENT)
+
+    def test_an_unknown_backup_format_is_rejected(self) -> None:
+        def mutate(data: dict) -> None:
+            manifest = json.loads(data[MANIFEST_NAME].decode("utf-8"))
+            manifest["format"] = "not-a-backup"
+            data[MANIFEST_NAME] = json.dumps(manifest).encode("utf-8")
+
+        with self.assertRaises(WorkbenchError) as caught:
+            self.backup.verify(str(self._tamper(mutate)))
+        self.assertEqual(caught.exception.code, INVALID_INPUT)
+
+    def test_an_invalid_database_entry_is_rejected(self) -> None:
+        def mutate(data: dict) -> None:
+            manifest = json.loads(data[MANIFEST_NAME].decode("utf-8"))
+            manifest["database"] = "not-a-record"
+            data[MANIFEST_NAME] = json.dumps(manifest).encode("utf-8")
+
+        with self.assertRaises(WorkbenchError) as caught:
+            self.backup.verify(str(self._tamper(mutate)))
+        self.assertEqual(caught.exception.code, INVALID_INPUT)
+
+    def test_an_invalid_blob_manifest_is_rejected(self) -> None:
+        def mutate(data: dict) -> None:
+            manifest = json.loads(data[MANIFEST_NAME].decode("utf-8"))
+            manifest["blobs"] = [{"hash": "not-a-hash"}]
+            data[MANIFEST_NAME] = json.dumps(manifest).encode("utf-8")
+
+        with self.assertRaises(WorkbenchError) as caught:
+            self.backup.verify(str(self._tamper(mutate)))
+        self.assertEqual(caught.exception.code, INVALID_INPUT)
+
+    def test_a_zero_schema_version_is_rejected(self) -> None:
+        def mutate(data: dict) -> None:
+            manifest = json.loads(data[MANIFEST_NAME].decode("utf-8"))
+            manifest["schemaVersion"] = 0
+            data[MANIFEST_NAME] = json.dumps(manifest).encode("utf-8")
+
+        with self.assertRaises(WorkbenchError) as caught:
+            self.backup.verify(str(self._tamper(mutate)))
+        self.assertEqual(caught.exception.code, INVALID_INPUT)
+
 
 class RestoreTest(BackupTestCase):
     def test_restore_to_a_new_directory_preserves_the_original(self) -> None:
@@ -353,6 +448,66 @@ class RestoreTest(BackupTestCase):
                 operation=self.operation({"action": "restore"}),
             )
         self.assertEqual(caught.exception.code, INVALID_INPUT)
+
+    def test_a_non_string_target_is_refused(self) -> None:
+        result = self.make_backup()
+        with self.assertRaises(WorkbenchError) as caught:
+            self.backup.restore(
+                archive_path=result["path"], target=123,
+                operation=self.operation({"action": "restore"}),
+            )
+        self.assertEqual(caught.exception.code, INVALID_INPUT)
+
+    def test_a_repeated_restore_operation_replays_the_first_result(self) -> None:
+        result = self.make_backup()
+        operation = self.operation({"action": "restore"})
+        first = self.backup.restore(
+            archive_path=result["path"],
+            target=str(self.base / "restored-once"),
+            operation=operation,
+        )
+        second = self.backup.restore(
+            archive_path=result["path"],
+            target=str(self.base / "restored-twice"),
+            operation=operation,
+        )
+        self.assertTrue(second["replayed"])
+        self.assertEqual(
+            second["result"]["restoredDataDir"],
+            first["result"]["restoredDataDir"],
+        )
+        self.assertFalse((self.base / "restored-twice").exists())
+
+    def test_a_restored_database_referencing_a_missing_blob_is_refused(self) -> None:
+        """A verified archive can still be incomplete: the database may name
+        content the manifest no longer carries. Restore checks the restored
+        directory itself, so that combination is refused rather than switched
+        to."""
+        result = self.make_backup()
+        referenced = set(self.store.referenced_blob_hashes())
+        source = Path(result["path"])
+        with zipfile.ZipFile(source, "r") as src:
+            data = {info.filename: src.read(info.filename) for info in src.infolist()}
+        manifest = json.loads(data[MANIFEST_NAME].decode("utf-8"))
+        entry = next(item for item in manifest["blobs"] if item["hash"] in referenced)
+        manifest["blobs"] = [
+            item for item in manifest["blobs"] if item["hash"] != entry["hash"]
+        ]
+        del data[BLOB_PREFIX + entry["hash"]]
+        data[MANIFEST_NAME] = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+        tampered = self.base / "missing-blob.dpwb.zip"
+        with zipfile.ZipFile(tampered, "w", zipfile.ZIP_DEFLATED) as dst:
+            for name, body in data.items():
+                dst.writestr(name, body)
+        # The manifest itself is still structurally valid, so verification passes.
+        self.assertTrue(self.backup.verify(str(tampered))["valid"])
+        with self.assertRaises(WorkbenchError) as caught:
+            self.backup.restore(
+                archive_path=str(tampered),
+                target=str(self.base / "restore-missing-blob"),
+                operation=self.operation({"action": "restore"}),
+            )
+        self.assertEqual(caught.exception.code, CORRUPT_CONTENT)
 
 
 def _write_v1_database(path: Path) -> None:
