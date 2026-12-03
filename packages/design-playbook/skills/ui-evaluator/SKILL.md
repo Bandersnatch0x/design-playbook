@@ -94,6 +94,8 @@ When L6 proof includes an `a11y tree` artifact, interpret it with [`references/a
 
 When `.scratch/<run>/craft-guard.md` exists, consume exactly one seven-column audit row for every registry craft entry whose applicability predicate evaluates to `applicable`. Use the full catalog, or every **enabled** subset row when the contract declares a smaller set. Registry index: [`../design-playbook/references/rules.md`](../design-playbook/references/rules.md); entries live in its `rules/` part files. Summarize the applicable count, and warn when every evaluated entry is `not-applicable`, any `not-applicable` row lacks an observable reason, or the `blocked` rate is abnormal. Audit rows are advisory. Verify their rendered and source evidence and exception checks. Use the authoritative recirculate map below to choose declaration source and assign severity. A detector never decides source, severity, or verdict. Carry every `blocked` row into evaluation as a craft proof gap. Implemented UI cannot claim complete craft Pass while required rendered or source proof is blocked. Planning-only work records an explicit `not-applicable` reason without claiming rendered inspection. Keep craft detector rows out of the G6 manifest and L6 evidence ledger: they are craft-stage audit records, not runtime artifacts or criterion results.
 
+Record domain coverage before findings. Follow [`references/rubric.md`](references/rubric.md#domain-coverage) for family order, state definitions, and unreviewed-domain reporting. Coverage does not expand the declared check set or change the verdict.
+
 Record an evidence ledger before writing findings. Every L6 criterion has exactly one row:
 
 ```text
@@ -186,7 +188,9 @@ The report artifact remains `point-back.md` (no new file). The machine face is u
 ## Positive findings        (S0/info rows + pattern-level positives; AC-level
                              positives are the ledger pass rows themselves)
 ## Coverage statement       (exhaustive-review completion / sampling + reasons /
-                             explicit unreviewed list; G11 checks existence)
+                             explicit unreviewed list; domain coverage table
+                             with every not reviewed or blocked domain carried
+                             here; G11 checks existence)
 ## Limitations statement    (judgment-class dimensions, no-user-evidence scope,
                              pass scope, assumed dependencies, machine-face
                              boundary, text-face review note when no visual
@@ -204,6 +208,24 @@ Coverage levels:
 - **sampled**: edge cases by five-state x page matrix, with reasons recorded.
 - **explicit unreviewed**: everything else, never defaults to pass. Unreviewed is not pass: it produces no pass contribution.
 
+The Coverage statement carries one row per rule family in registry order and an explicit unreviewed-domains line:
+
+```text
+Domain coverage:
+- CRAFT: reviewed — <bound evidence and checked entries>
+- A11Y: blocked — <missing required proof and affected entries>
+- RESP: reviewed — <bound evidence>
+- I18N: not reviewed — <no applicable check; observable reason>
+- PERF: blocked — <missing measurement>
+- SEC: reviewed — <bound evidence>
+- COPY: not reviewed — <sampled entries; remaining entries and reason>
+- DECIDE: reviewed — <bound decision entries>
+- STATE: reviewed — <bound interaction evidence>
+Unreviewed domains: A11Y, I18N, PERF, COPY — <unchecked entries or missing proof>
+```
+
+List every `not reviewed` or `blocked` family on the unreviewed-domains line, or write `none` when no family is omitted or blocked. Repeat those gaps in Limitations. The overall verdict cannot stand in for the domain table. Keep the existing six-block structure and verdict rules.
+
 When the run profile is P3, the Coverage statement carries the sampling matrix the machine gate reads — the marker line, then one line per spec-declared L5 cell:
 
 ```text
@@ -216,7 +238,7 @@ A missing cell line is a coverage gap, not prose to summarize. Keep the marker a
 
 Positive findings are acceptance evidence, not decoration. Every L6 `pass` on implemented UI requires at least one bound rendered or interaction artifact. Measurement and source corroborate but never carry a pass alone. Planning-only passes rest on declaration coverage and must not claim a render or test occurred. Missing evidence is `blocked` (unverifiable), never `fail`, "not tested" and "tested and failed" are different facts.
 
-**Done when:** all six blocks are present. The Coverage statement names the exhaustive completion status and the explicit unreviewed list (G11). Every pass row cites bound evidence. Limitations name the judgment-class dimensions, assumed dependencies, and the roots actually read. Return the report as your final message; do not write files or run commands. The caller writes the returned text verbatim to `point-back.md` and runs `python scripts/g2_g4_pointback.py .scratch/<run>/point-back.md` right away (structural gate; the repair-proof obligation over captured artifact facts is decided by `validate_run.py`), without waiting for the end-of-run `validate_run.py` sweep.
+**Done when:** all six blocks are present. The Coverage statement names the exhaustive completion status, the explicit unreviewed list (G11), and the domain table, with every `not reviewed` or `blocked` domain repeated in Limitations. Every pass row cites bound evidence. Limitations name the judgment-class dimensions, assumed dependencies, and the roots actually read. Return the report as your final message; do not write files or run commands. The caller writes the returned text verbatim to `point-back.md` and runs `python scripts/g2_g4_pointback.py .scratch/<run>/point-back.md` right away (structural gate; the repair-proof obligation over captured artifact facts is decided by `validate_run.py`), without waiting for the end-of-run `validate_run.py` sweep.
 
 If the caller returns the machine validation's structure errors for a complete current report, use
 the formatting-only correction mode: correct only those structures — block names, sampling-matrix
