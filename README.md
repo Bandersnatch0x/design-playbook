@@ -191,7 +191,7 @@ Nine skills in the package (`/design-playbook:<name>`):
 
 - [Decision prechecks](packages/design-playbook/skills/ui-picker/SKILL.md#precheck-record-only) record brief fit, information order, action completeness, product specificity, and visual restraint. Risks stay visible without forcing a new decision tier.
 - [Check intensity](packages/design-playbook/skills/craft-guard/SKILL.md#check-intensity) reuses S3 / fact hard checks, evidence-bound S2 exemptions, and S1 observations with S0 positive or info records. Rule status still controls exemption authority.
-- [CRAFT-12, Template-default signals](packages/design-playbook/skills/design-playbook/references/rules/craft.md#craft-12--template-default-signals), is an advisory protocol check of rendered output against the brief, baseline, and direction decision. It is not an automatic style detector or a blocking taste rule.
+- [CRAFT-12, Template-default signals](packages/design-playbook/skills/design-playbook/references/rules/craft.md#craft-12--template-default-signals) is an advisory protocol check of rendered output against the brief, baseline, and direction decision. It is not an automatic style detector or a blocking taste rule.
 - [Craft value checks](packages/design-playbook/skills/craft-guard/references/craft.md#craft-value-checks) inspect corners, boundaries, icon weight, hover capability, and motion timing. Project tokens take precedence over generic values.
 - [Domain coverage](packages/design-playbook/skills/ui-evaluator/references/rubric.md#domain-coverage) records `reviewed`, `not reviewed`, or `blocked` per rule family. Unreviewed domains remain explicit in Coverage and Limitations; the six-block report and verdict rules stay unchanged.
 
