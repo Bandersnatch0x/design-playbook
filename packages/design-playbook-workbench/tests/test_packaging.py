@@ -69,6 +69,7 @@ class DistributionTest(unittest.TestCase):
             self.assertIn("frame-ancestors 'none'", resource.content_security_policy)
         self.assertIsNone(resources.lookup("/../session/session.json"))
         self.assertIsNone(resources.lookup("/app.js/extra"))
+        self.assertIsNone(resources.lookup(None))
 
     def test_shared_ui_lock_and_its_copies_ship_in_the_distribution(self) -> None:
         # ADR-0048: the flat web/* glob is what carries the lock and the
