@@ -4119,6 +4119,44 @@ class WorkspaceNavigationOwnershipTest(unittest.TestCase):
         self.assertIn(f"/projects/{alpha}/", self.command_requests[0].url)
         self.assertFalse(self._leave_page_is_blocked())
 
+    def test_retry_success_moves_focus_to_workspace_title(self) -> None:
+        alpha, beta, canvas_id = self._blocked_readonly_retry_draft()
+        self._change_alpha_grants(["read", "write"])
+
+        self.page.click("#canvas-retry")
+        title = self.page.locator("#workspace-title")
+        expect(title).to_have_text("Beta")
+        expect(title).to_have_accessible_name("Beta")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        self.assertEqual(len(self._canvas_document(alpha, canvas_id)["boards"]), 2)
+        self.assertEqual(self._server_current(), beta)
+        self._settle()
+        self.assertEqual(
+            self.page.evaluate("document.activeElement.id || document.activeElement.tagName"),
+            "workspace-title",
+        )
+
+    def test_retry_convergence_keeps_focus_on_another_visible_control(self) -> None:
+        self._blocked_readonly_retry_draft()
+        self._change_alpha_grants(["read", "write"])
+        reads: list = []
+
+        def hold_convergence(route: Route) -> None:
+            reads.append((route, route.fetch()))
+            if len(reads) != 2:
+                route.fulfill(response=reads[-1][1])
+
+        self.page.route("**/api/v1/projects", hold_convergence)
+        self.page.click("#canvas-retry")
+        self._wait_for(lambda: len(reads) == 2, "retry's convergence GET")
+        self.page.click("#project-path")
+        reads[1][0].fulfill(response=reads[1][1])
+
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        self._settle()
+        expect(self.page.locator("#project-path")).to_be_focused()
+
     def test_retry_keeps_same_canvas_edits_during_project_read(self) -> None:
         alpha, beta, canvas_id = self._blocked_readonly_retry_draft()
         self._change_alpha_grants(["read", "write"])

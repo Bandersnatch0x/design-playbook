@@ -5229,7 +5229,10 @@ elements.canvasRetry.addEventListener("click", async () => {
   // 重试是“保存草稿”的既有入口；它确认后，此前被迫阻塞的列表事实通过
   // 同一个 owner 重新收敛。
   if (retryIsCurrent() && state.navigationBlocked && !canvasHasUnsavedEdits()) {
-    loadProjects();
+    if (await loadProjects() && elements.canvasPanel.hidden
+        && !elements.workspaceHeader.hidden && document.activeElement === document.body) {
+      elements.workspaceTitle.focus();
+    }
   }
 });
 elements.canvasFork.addEventListener("click", forkCanvas);
