@@ -8156,13 +8156,13 @@ class FailureExplanationJourneyTest(unittest.TestCase):
 
         row_action(self._row("Alpha"), "proposals").click()
         expect(self.page.locator(".proposal-item")).to_have_count(1)
-        self.page.locator(".reject-button").click()
-        expect(self.page.locator("#proposals-undo")).to_be_visible()
         alpha = self.projects["Alpha"]
         with self.page.expect_response(
             lambda r: f"/projects/{alpha}/actions/proposals/" in r.url and r.url.endswith("/reject"),
-            timeout=10000,
+            timeout=30000,
         ) as rejected:
+            self.page.locator(".reject-button").click()
+            expect(self.page.locator("#proposals-undo")).to_be_visible()
             row_action(self._row("Beta"), "proposals").click()
             expect(error).to_contain_text("beta-reject-failed")
         self.assertEqual(rejected.value.status, 200)
