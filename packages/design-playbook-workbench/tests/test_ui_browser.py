@@ -8148,27 +8148,38 @@ class FailureExplanationJourneyTest(unittest.TestCase):
         beta = self.projects["Beta"]
         self._refuse(f"**/api/v1/projects/{beta}/actions/proposals/*/reject", "beta-reject-failed")
         row_action(self._row("Beta"), "proposals").click()
+        # Switching projects is an accepted navigation, so the panel keeps the
+        # previous project's rows until the open round-trip commits. The heading
+        # names the project the reject below is bound to; an item count alone
+        # would accept a stale row from the other project on a slow host.
+        expect(self.page.locator("#proposals-heading")).to_contain_text("Beta")
         expect(self.page.locator(".proposal-item")).to_have_count(1)
-        with self.page.expect_response(lambda r: r.url.endswith("/reject"), timeout=10000):
+        with self.page.expect_response(lambda r: r.url.endswith("/reject"), timeout=15000):
             self.page.locator(".reject-button").click()
         error = self.page.locator("#proposals-error")
         expect(error).to_contain_text("beta-reject-failed")
 
         row_action(self._row("Alpha"), "proposals").click()
+        expect(self.page.locator("#proposals-heading")).to_contain_text("Alpha")
         expect(self.page.locator(".proposal-item")).to_have_count(1)
         alpha = self.projects["Alpha"]
         with self.page.expect_response(
             lambda r: f"/projects/{alpha}/actions/proposals/" in r.url and r.url.endswith("/reject"),
-            timeout=10000,
+            timeout=15000,
         ) as rejected:
             self.page.locator(".reject-button").click()
             expect(self.page.locator("#proposals-undo")).to_be_visible()
             row_action(self._row("Beta"), "proposals").click()
+            expect(self.page.locator("#proposals-heading")).to_contain_text("Beta")
+            expect(self.page.locator(".proposal-item")).to_have_count(1)
             expect(error).to_contain_text("beta-reject-failed")
             # A second reject flushes the pending Alpha reject while Beta is the
             # current proposals panel: this is the project-binding seam.
             self.page.locator(".reject-button").click()
         self.assertEqual(rejected.value.status, 200)
+        # The second Beta reject is only there to flush Alpha's; cancel its
+        # undo window so the test leaves no request behind.
+        self.page.locator("#proposals-undo-button").click()
         self._settle()
         expect(self.page.locator("#workspace-title")).to_have_text("Beta")
         expect(error).to_contain_text("beta-reject-failed")
