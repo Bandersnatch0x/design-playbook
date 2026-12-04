@@ -54,10 +54,10 @@ After install, skills and commands are **namespaced** by the plugin name:
 | `/design-playbook:design-baseline` | Discover/validate/draft the project `DESIGN.md` baseline |
 | `/design-playbook:reference-intake` | Reference contract skill (screenshot/URL/analogy) |
 | `/design-playbook:ux-spec` | Six-layer spec skill |
-| `/design-playbook:ui-picker` | Shell + components skill |
-| `/design-playbook:craft-guard` | Craft / anti-slop skill |
+| `/design-playbook:ui-picker` | Shell + components and record-only decision prechecks |
+| `/design-playbook:craft-guard` | Review hierarchy, feedback, motion, and template-default signals against the project baseline |
 | `/design-playbook:native-craft` | Native-feel desktop declaration skill |
-| `/design-playbook:ui-evaluator` | Point-back acceptance skill |
+| `/design-playbook:ui-evaluator` | Point-back acceptance with rule-family coverage and explicit unreviewed domains |
 | `/design-playbook:component-distill` | Cross-run component/token proposal skill and command; report-only, promotion requires a user decision |
 | `/design-playbook:design-io` | Full pipeline command |
 | `/design-playbook:ux-spec` | Spec-only command |
@@ -68,6 +68,14 @@ After install, skills and commands are **namespaced** by the plugin name:
 | `/design-playbook:doctor` | Install health diagnosis |
 
 Bare `/design-io` is **not** the installed name — always use the `design-playbook:` prefix.
+
+## Design checks
+
+[ui-picker prechecks](skills/ui-picker/SKILL.md#precheck-record-only) record brief fit, information order, action completeness, product specificity, and visual restraint before Fill. They add no gate or forced decision-tier upgrade.
+
+[craft-guard intensity](skills/craft-guard/SKILL.md#check-intensity) reuses the existing axis: S3 / fact hard checks, evidence-bound S2 exemptions where eligible, and S1 observations with S0 positive or info records. Registry status controls exemption authority. [CRAFT-12, Template-default signals](skills/design-playbook/references/rules/craft.md#craft-12--template-default-signals) stays an advisory protocol check, not a machine detector or a blocking taste rule. [Craft value checks](skills/craft-guard/references/craft.md#craft-value-checks) inspect corners, boundaries, icon weight, hover capability, and motion timing using project tokens, not universal values.
+
+[Evaluator domain coverage](skills/ui-evaluator/references/rubric.md#domain-coverage) records `reviewed`, `not reviewed`, or `blocked` per rule family. Coverage names unreviewed domains and Limitations repeats their gaps. The six-block point-back report and verdict rules are unchanged.
 
 ## Install (pi)
 

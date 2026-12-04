@@ -7,6 +7,24 @@
 
 Dimensions are read from the scene. No hardcoded list. **Every criterion must point back to a declaration.**
 
+## Domain coverage
+
+Use the registry index's first-occurrence family order:
+
+```text
+CRAFT → A11Y → RESP → I18N → PERF → SEC → COPY → DECIDE → STATE
+```
+
+Record one row per family in the Coverage statement. Each row has one state and one sentence of evidence or reason:
+
+- `reviewed`: all in-scope predicates and applicable checks were evaluated with required evidence. Hits remain findings; reviewed does not mean passed.
+- `not reviewed`: no applicable check was reviewed, or coverage was partial. Name the unchecked entries and reason. If no check applies, cite the unmet predicate rather than imply review.
+- `blocked`: at least one in-scope check lacks required proof. This takes precedence over partial review. Name the missing proof and any unchecked entries.
+
+Do not label a family `reviewed` while one of its checks is blocked. Planning-only review can cover declarations but cannot claim rendered inspection.
+
+Keep an explicit `Unreviewed domains:` line in Coverage. Include every `not reviewed` and `blocked` family with its gap, or write `none`. Repeat those gaps in Limitations. Keep declaration-domain checks in the evaluator's existing check set; this table adds no new declaration authority, rule, or verdict condition. Per-rule craft results remain in craft audit rows, never in the L6 evidence ledger. Per-criterion evidence remains in that ledger. Findings still sort blocking first.
+
 ## Recirculate examples
 
 | Finding | Surface wording | Points back to |

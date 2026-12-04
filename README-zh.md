@@ -175,13 +175,21 @@ design-baseline? → reference-intake? → ux-spec? → plan? → (native-craft?
 | `design-baseline` | 🧭 初始化发现、校验或从已有 UI 生成项目 `DESIGN.md` 草稿 |
 | `reference-intake` | 📎 参考契约（截图/URL/类比 → Keep/Change/Do not copy） |
 | `ux-spec` | 📋 六层 spec 声明（S0-S6 成形会话：问题/假设/确认批次 + 会话工件） |
-| `ui-picker` | 🧱 骨架 + 组件语义 + 设计决策条目（记录/对比/探索三档） |
-| `craft-guard` | 🛡️ 细节工艺检查——间距、层级、动效等手作细节（反 AI 味），对照内置规则表 |
+| `ui-picker` | 🧱 骨架 + 组件语义 + 设计决策条目（记录/对比/探索三档），附只记录的决策预检 |
+| `craft-guard` | 🛡️ 按项目基线检查层级、反馈、动效与默认模板信号 |
 | `native-craft` | 🖥️ 桌面原生手感声明 |
-| `ui-evaluator` | ✅ 验收——每个发现都指回它违反的声明，blocking 发现回流重修；以会话隔离的只读 fork 运行（不是文件系统沙箱），产出者对话不是输入 |
+| `ui-evaluator` | ✅ 验收包含规则家族的域覆盖与显式未审域。每个发现都指回所属声明，blocking 发现回流重修；以会话隔离的只读 fork 运行（不是文件系统沙箱），产出者对话不是输入 |
 | `component-distill` | 已有跨 run 组件/token 晋升提案，只出报告；持久晋升需用户裁决，不属于单 run 管线 |
 
 **八个命令**：`design-io`（全链路）· `ux-spec`（只出 spec）· `ui-review`（只验收）· `run-review`（跨 run 复盘）· `run-status`（阶段与恢复叙述）· `run-handoff`（为已评审 run 出静态交付包）· `doctor`（安装面健康）· `component-distill`（跨 run 提案，不自动晋升）
+
+### 设计检查
+
+- [决策预检](packages/design-playbook/skills/ui-picker/SKILL.md#precheck-record-only) 记录 brief 贴合、信息顺序、交互完成度、产品特异性和视觉克制。风险必须可见，不强制改变决策档位。
+- [检查强度](packages/design-playbook/skills/craft-guard/SKILL.md#check-intensity) 复用现有 S3 / fact 硬项、绑定证据的 S2 豁免，以及 S1 观察和 S0 正向或信息记录。规则 status 仍决定豁免权限。
+- [CRAFT-12 默认模板信号](packages/design-playbook/skills/design-playbook/references/rules/craft.md#craft-12--template-default-signals) 将渲染结果与 brief、基线和方向决策对照，保持 advisory protocol-check，不是自动风格检测器或阻塞性审美规则。
+- [craft 值检查](packages/design-playbook/skills/craft-guard/references/craft.md#craft-value-checks) 检查圆角、边界、图标字重协调、hover 能力和动效时序，以项目 token 为准，不套用通用数值表。
+- [域覆盖](packages/design-playbook/skills/ui-evaluator/references/rubric.md#domain-coverage) 为每个规则家族记录 `reviewed / not reviewed / blocked`。Coverage 和 Limitations 显式保留未审域；六块报告与 verdict 规则不变。
 
 ## 🎚️ Run 档位（P1/P2/P3）
 

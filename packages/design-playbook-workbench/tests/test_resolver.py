@@ -73,6 +73,27 @@ class ResolverTest(unittest.TestCase):
             )
         self.assertEqual(caught.exception.code, INVALID_TARGET)
 
+    def test_a_malformed_or_unknown_project_id_is_refused(self) -> None:
+        for project_id in (123, "project_does_not_exist"):
+            with self.subTest(project_id=project_id):
+                with self.assertRaises(WorkbenchError) as caught:
+                    self.resolve(project_id=project_id)
+                self.assertEqual(caught.exception.code, INVALID_TARGET)
+
+    def test_a_malformed_request_id_is_refused(self) -> None:
+        with self.assertRaises(WorkbenchError) as caught:
+            self.resolve(project=str(self.directory), request_id=123)
+        self.assertEqual(caught.exception.code, INVALID_TARGET)
+
+    def test_a_request_missing_from_the_registry_is_refused(self) -> None:
+        with self.assertRaises(WorkbenchError) as caught:
+            self.resolve(
+                project=str(self.directory),
+                request_id="req_unknown_2",
+                task_lookup=lambda request_id: None,
+            )
+        self.assertEqual(caught.exception.code, INVALID_TARGET)
+
     def test_implicit_targets_are_all_refused(self) -> None:
         home = str(__import__("pathlib").Path.home())
         for raw in (

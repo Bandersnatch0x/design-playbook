@@ -255,6 +255,21 @@ class DDEntryParseTests(unittest.TestCase):
         self.assertEqual(parse_dd_entries(text), [])
         self.assertEqual(check_g10(text), [])
 
+    def test_record_only_precheck_preserves_record_tier(self) -> None:
+        precheck = """```text
+precheck:
+  brief-fit: pass — 对应已声明的导出入口
+  information-order: at-risk — 行选择的比较尚待补充
+  action-completeness: pass — 已声明失败恢复动作
+  product-specificity: at-risk — 与其他列表构图接近
+  visual-restraint: not-applicable — 本次点修未改变视觉强调
+```
+
+"""
+        text = TOP_BLOCK + precheck + _report(R_BLOCK)
+        self.assertEqual(check_g10(text), [])
+        self.assertEqual(parse_dd_entries(text)[0].tier, "record")
+
     def test_folded_flow_map_items_parse_like_single_line(self) -> None:
         # Issue #44: a `- {…}` item may fold onto following lines while its
         # braces stay unbalanced (the shape the decisions.md schema example

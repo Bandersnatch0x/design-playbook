@@ -73,7 +73,32 @@ risks: …
 
 `baseline-changes: none` tolerates a trailing same-line note (the machine face reads the `none` value token). Substantive commentary goes on its own line instead.
 
-**Done when:** the report exists, records the bound baseline or explicit waiver, and coding has not started without it. Machine check right after writing the report: `python scripts/g10_design_decisions.py .scratch/<run>/decision-report.md`, do not wait for the end-of-run `validate_run.py` sweep.
+**Done when:** the report exists, records the bound baseline or explicit waiver, carries the precheck lines below, and coding has not started without it. Machine check right after writing the report: `python scripts/g10_design_decisions.py .scratch/<run>/decision-report.md`, do not wait for the end-of-run `validate_run.py` sweep.
+
+#### Precheck (record-only)
+
+After the existing top block and before any DD entry, record the five precheck dimensions below. Use the available brief, baseline, region plan, and candidate descriptions. Do not claim rendered inspection before Fill. These record-only checks add no gate and never change a DD tier.
+
+| Dimension | Judgment question |
+| --- | --- |
+| Brief fit | Does every region and material style choice trace to a named brief fact or contract field? |
+| Information order | Does the reading order match the order in which the user makes decisions in this task? |
+| Action completeness | Does each primary action have its next state and a recovery path? |
+| Product specificity | Would this same shell and component set serve an unrelated brief unchanged? |
+| Visual restraint | Does emphasis stay inside the declared hierarchy budget? |
+
+Each line takes `pass`, `at-risk`, or `not-applicable`, plus one sentence of evidence. `not-applicable` needs an observable reason.
+
+```text
+precheck:
+  brief-fit: pass — <evidence>
+  information-order: at-risk — <evidence>
+  action-completeness: pass — <evidence>
+  product-specificity: at-risk — <evidence>
+  visual-restraint: not-applicable — <reason>
+```
+
+Keep each `at-risk` result in the report's risks line with its evidence. A risk is not proof of a default template. When comparison shows the same composition would serve an unrelated brief unchanged, revisit the candidate deck and add a brief-specific alternative. Compare it within the existing DD tier and answer `DECIDE-01@1` for compare or explore entries.
 
 #### DD entry blocks (append after the top block)
 

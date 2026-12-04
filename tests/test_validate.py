@@ -589,42 +589,19 @@ class ValidateGateTests(unittest.TestCase):
         self.assertIn("PERF-01: measured-threshold entry has no threshold field", result.stdout)
 
     def test_thirty_first_registry_entry_trips_the_split_clause(self) -> None:
-        # The split clause measures the entry-bearing layout: a *single-file*
-        # registry over 30 entries must red. Rebuild rules.md as that
-        # single-file form from the shipped parts, then add the 31st entry.
+        # 真实注册表已有 31 条；合为单文件后校验器必须报告超过分拆上限。
         references = self._pkg("skills", "design-playbook", "references")
         parts = sorted((references / "rules").glob("*.md"))
         self.assertTrue(parts)
         text = "\n\n".join(part.read_text(encoding="utf-8") for part in parts)
-        start = text.index("## CRAFT-11 — ")
-        end = text.find("\n## ", start + 1)
-        block = text[start:end] if end != -1 else text[start:]
-        extra = block.replace("CRAFT-11", "CRAFT-12")
-        (references / "rules.md").write_text(
-            text.rstrip("\n") + "\n\n" + extra, encoding="utf-8")
+        (references / "rules.md").write_text(text, encoding="utf-8")
         result = self.validate()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("FAIL  registry within the single-file limits (31 entries", result.stdout)
 
     def test_split_layout_satisfies_the_split_clause(self) -> None:
-        # Same 31st entry, but inside one part: the registry stays split, so
-        # the clause is satisfied and the only new failure is the entry's own.
-        part = self._pkg("skills", "design-playbook", "references",
-                         "rules", "craft.md")
-        text = part.read_text(encoding="utf-8")
-        start = text.index("## CRAFT-11 — ")
-        end = text.find("\n## ", start + 1)
-        block = text[start:end] if end != -1 else text[start:]
-        extra = block.replace("CRAFT-11", "CRAFT-12")
-        part.write_text(text.rstrip("\n") + "\n\n" + extra, encoding="utf-8")
-        index = self._pkg("skills", "design-playbook", "references", "rules.md")
-        index.write_text(
-            index.read_text(encoding="utf-8").replace(
-                "CRAFT-11\n", "CRAFT-11 CRAFT-12\n", 1),
-            encoding="utf-8",
-        )
         result = self.validate()
-        self.assertNotIn("FAIL  registry within the single-file limits", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("ok    registry within the single-file limits (31 entries", result.stdout)
 
     def test_external_name_in_a_skill_fails(self) -> None:
