@@ -25,4 +25,8 @@ Registry: `skills/design-playbook/references/rules.md`. Applicable rows evaluate
 | CRAFT-10@1 | applicable | structural devices used (eyebrow, numbering 01/02, boundary panel) | clear | evidence/L6.4-desktop-1440.png | index.html:11, 45-49 | none | - |
 | DECIDE-01@1 | applicable | decision report carries DD-0001 tier: compare | clear | evidence/L6.4-desktop-1440.png (chosen option A rendered: native directory links + single article) | run/decision-report.md:38-42 (compare tier recorded with rationale) | none | - |
 
-Applicable count: 12 (CRAFT-01/02/04/06/09/10, A11Y-01/02, RESP-01, COPY-01/02/03, DECIDE-01). No blocked rows; no hits.
+Historical review recorded no hits or blocked rows for the evaluated entries above. The supplementary row below is not a re-review and does not change that historical verdict.
+
+| ID@ver | Applicability | Predicate reason / missing proof | Result | Rendered evidence | Source evidence | Exception check | Positive fix |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| CRAFT-12@1 | blocked | 条目 2026-12-03 注册，晚于本 run 存档；未采集首屏、重复区块与 brief、基线及方向决策的渲染和源码对照 | - | - | - | - | - |

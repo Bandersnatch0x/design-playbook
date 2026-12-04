@@ -44,6 +44,29 @@ class ProtocolFaceTests(unittest.TestCase):
     def test_shipped_registry_is_clean(self) -> None:
         self.assertEqual(_errors(REGISTRY_TEXT), [])
 
+    def test_template_default_rule_stays_advisory_and_declaration_bound(self) -> None:
+        entries = rules_registry.parse_registry(REGISTRY_TEXT)
+        entry = next(item for item in entries if item.id == "CRAFT-12")
+        expected = {
+            "version": "1",
+            "title": "Template-default signals",
+            "status": "advisory",
+            "check-type": "protocol-check",
+            "authority": "advisory-aesthetic",
+            "severity-default": "S2 / judgment",
+            "provenance": "benchmark-input-only",
+            "evidence-layers": "rendered>=1, source>=1",
+        }
+        for key, value in expected.items():
+            with self.subTest(key=key):
+                self.assertEqual(entry.fields[key], value)
+        self.assertIn("DECIDE-01@1", entry.fields["related"])
+        self.assertIn("benchmark-informed, first-party wording", entry.fields["history"])
+        signal_count = len(entry.fields["signals-rendered"].split(";"))
+        self.assertGreaterEqual(signal_count, 5)
+        self.assertLessEqual(signal_count, 8)
+        self.assertEqual(_errors(REGISTRY_TEXT), [])
+
     def test_missing_fix_fails(self) -> None:
         errors = _errors(_mutate("CRAFT-01", "fix", None))
         self.assertIn("CRAFT-01: missing required field fix", errors)

@@ -67,9 +67,9 @@ def _write_index(root: Path, parts: dict[str, str], order: list[str],
 class RealLayoutTests(unittest.TestCase):
     def test_shipped_index_loads_every_entry_in_declared_order(self) -> None:
         entries = rules_registry.load_registry(REGISTRY_PATH)
-        self.assertEqual(len(entries), 30)
+        self.assertEqual(len(entries), 31)
         self.assertEqual(entries[0].id, "CRAFT-01")
-        self.assertEqual(entries[-1].id, "CRAFT-11")
+        self.assertEqual(entries[-1].id, "CRAFT-12")
         self.assertGreaterEqual(
             len({entry.source for entry in entries}), 2,
             "shipped registry must be physically split",
@@ -382,7 +382,31 @@ class ConsumerFailureTests(unittest.TestCase):
 
     def test_g8_p3_empty_audit_reports_every_missing_row(self) -> None:
         entries, _ = g8.load_registry()
-        self.assertEqual(len(g8.check_g8_run("", entries, "P3")), 30)
+        self.assertEqual(len(g8.check_g8_run("", entries, "P3")), 31)
+
+    def test_new_template_rule_cannot_disappear_from_full_audit(self) -> None:
+        entries, _ = g8.load_registry()
+        craft = (PKG / "examples" / "export-entry" / "run" / "craft-guard.md")
+        text = craft.read_text(encoding="utf-8")
+        self.assertEqual(g8.check_g8_run(text, entries, "P2"), [])
+        missing = "\n".join(
+            line for line in text.splitlines() if not line.startswith("| CRAFT-12@")
+        )
+        findings = g8.check_g8_run(missing, entries, "P2")
+        self.assertEqual(
+            [(item.rule_id, item.expected) for item in findings],
+            [("G8.run_missing_row", "one seven-column row for CRAFT-12@1")],
+        )
+
+    def test_new_template_rule_blocked_row_needs_a_reason(self) -> None:
+        entries, _ = g8.load_registry()
+        valid = "| CRAFT-12@1 | blocked | 渲染与源码对照未采集 | - | - | - | - | - |"
+        self.assertEqual(g8.check_g8_run(valid, entries, "P1"), [])
+        invalid = valid.replace("渲染与源码对照未采集", "-")
+        self.assertEqual(
+            [item.rule_id for item in g8.check_g8_run(invalid, entries, "P1")],
+            ["G8.run_row"],
+        )
 
     def test_g8_real_cli_p3_empty_audit_exits_1(self) -> None:
         craft = self.root / "craft-guard.md"
