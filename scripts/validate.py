@@ -22,6 +22,7 @@ from pathlib import Path
 # than run as `python scripts/validate.py` (mirrors doctor.py's guard).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _checks
+import generated_artifacts
 
 # The registry parser lives with the shipped package scripts so the
 # product-level G8 and the run-level G8 (g8_run_registry.py) share one
@@ -31,6 +32,7 @@ PKG = ROOT / "packages" / "design-playbook"
 sys.path.insert(0, str(PKG / "scripts"))
 import adapter_drift  # noqa: E402
 import adapter_matrix  # noqa: E402
+import frontmatter  # noqa: E402
 import rules_registry  # noqa: E402
 import self_audit  # noqa: E402
 
@@ -328,6 +330,29 @@ def validate_codex_manifest(pj: dict):
     return claude_version
 
 
+def validate_generated_artifacts() -> None:
+    print("== Generated artifact register ==")
+    # scripts/generated_artifacts.py is the one owner of "what is generated,
+    # from what, by what, and which test keeps it honest". Checking the row
+    # here means a new artifact cannot land without a gate, and release.py's
+    # validate step runs this file.
+    for entry in generated_artifacts.ARTIFACTS:
+        if entry.generator is not None:
+            check(
+                (ROOT / entry.generator).is_file(),
+                f"{entry.name}: generator present ({entry.generator})",
+            )
+        for artifact in entry.artifacts:
+            check(
+                (ROOT / artifact).is_file(),
+                f"{entry.name}: artifact present ({artifact})",
+            )
+        check(
+            (ROOT / entry.gate).is_file(),
+            f"{entry.name}: drift gate present ({entry.gate})",
+        )
+
+
 def validate_adapter_drift() -> None:
     print("== Adapter generator drift gate (ADR-0042) ==")
     _gen_script = PKG / "scripts" / "generate_adapter.py"
@@ -455,24 +480,91 @@ def validate_skill_frontmatter() -> None:
         sm = skill_dir / "SKILL.md"
         check(sm.is_file(), f"{skill_dir.name}/SKILL.md exists")
         if sm.is_file():
-            txt = sm.read_text(encoding="utf-8")
-            fm = txt.split("---", 2)
-            head = fm[1] if len(fm) >= 3 else ""
-            check(bool(re.search(r"^name:\s*\S", head, re.M)), f"{skill_dir.name} has name frontmatter")
-            check(bool(re.search(r"^description:\s*\S", head, re.M)), f"{skill_dir.name} has description frontmatter")
+            meta, _ = frontmatter.parse_frontmatter(sm.read_text(encoding="utf-8"))
+            check(bool(meta.get("name")), f"{skill_dir.name} has name frontmatter")
+            check(bool(meta.get("description")), f"{skill_dir.name} has description frontmatter")
+
+
+def validate_isolated_evaluator() -> None:
+    print("== Isolated evaluator invocation (T-160) ==")
+    plugin_name = _read_json(PKG / ".claude-plugin" / "plugin.json").get("name")
+    agents_dir = PKG / "agents"
+    agent_path = agents_dir / "ui-evaluator.md"
+    check(agents_dir.is_dir(), "agents/ at plugin root")
+    check(agent_path.is_file(), "read-only evaluator agent definition ships")
+    if agent_path.is_file():
+        meta, _body = frontmatter.parse_frontmatter(agent_path.read_text(encoding="utf-8"))
+        check(meta.get("name") == "ui-evaluator",
+              "evaluator agent name is ui-evaluator")
+        check(bool(meta.get("description")), "evaluator agent has description")
+        tools = {part.strip() for part in meta.get("tools", "").split(",") if part.strip()}
+        check(tools == {"Read", "Glob", "Grep"},
+              f"evaluator agent tools are read-only (got {sorted(tools)})")
+        check(meta.get("omitClaudeMd") == "true",
+              "evaluator agent omits CLAUDE.md instruction injection")
+        check(meta.get("model") == "inherit",
+              "evaluator agent inherits the user model")
+    fork_skills: list[tuple[str, dict[str, str]]] = []
+    for skill_dir in sorted((PKG / "skills").iterdir()):
+        skill_file = skill_dir / "SKILL.md"
+        if not skill_file.is_file():
+            continue
+        meta, _body = frontmatter.parse_frontmatter(skill_file.read_text(encoding="utf-8"))
+        if meta.get("context") == "fork":
+            fork_skills.append((skill_dir.name, meta))
+    check(bool(fork_skills), "at least one skill declares context: fork")
+    for skill_name, meta in fork_skills:
+        agent_id = meta.get("agent", "")
+        owner, _, local = agent_id.partition(":")
+        check(
+            bool(local) and owner == plugin_name,
+            f"{skill_name} fork agent is namespaced {plugin_name}:<agent> (got {agent_id!r})",
+        )
+        check(
+            bool(local) and (agents_dir / f"{local}.md").is_file(),
+            f"{skill_name} fork agent definition ships (agents/{local}.md)",
+        )
+        check(meta.get("background") == "false",
+              f"{skill_name} fork runs in the foreground (background: false)")
+    package_files = _read_json(PKG / "package.json").get("files", [])
+    check("agents" in package_files, "package.json files[] ships agents/")
+    evaluator_meta, _body = frontmatter.parse_frontmatter(
+        (PKG / "skills" / "ui-evaluator" / "SKILL.md").read_text(encoding="utf-8")
+    )
+    # T-160 N1: the named evaluator's own fork metadata is the contract. The
+    # generic loop above only proves *some* skill forks, so an unrelated fork
+    # would mask the evaluator silently falling back to inline.
+    check(evaluator_meta.get("context") == "fork",
+          "ui-evaluator itself declares context: fork")
+    check(evaluator_meta.get("background") == "false",
+          "ui-evaluator itself runs in the foreground (background: false)")
+    check(evaluator_meta.get("agent") == f"{plugin_name}:ui-evaluator",
+          f"ui-evaluator forks the shipped agent ({plugin_name}:ui-evaluator)")
 
 
 def validate_command_frontmatter() -> None:
     print("== Command frontmatter ==")
     for cmd in sorted((PKG / "commands").glob("*.md")):
-        txt = cmd.read_text(encoding="utf-8")
-        fm = txt.split("---", 2)
-        head = fm[1] if len(fm) >= 3 else ""
-        check(bool(re.search(r"^description:\s*\S", head, re.M)), f"{cmd.name} has description frontmatter")
+        meta, _ = frontmatter.parse_frontmatter(cmd.read_text(encoding="utf-8"))
+        check(bool(meta.get("description")), f"{cmd.name} has description frontmatter")
+
+
+RELEASE_BASELINE = re.compile(
+    r"Current repository release baseline: `v([0-9]+\.[0-9]+\.[0-9]+)`")
+
+
+def context_release_baseline() -> str | None:
+    """The version CONTEXT.md names as the current release baseline."""
+    context = ROOT / "CONTEXT.md"
+    if not context.is_file():
+        return None
+    match = RELEASE_BASELINE.search(context.read_text(encoding="utf-8"))
+    return match.group(1) if match else None
 
 
 def validate_release_identity(pj: dict) -> None:
-    print("== Release identity (ADR-0015): version vs command inventory ==")
+    print("== Release identity (ADR-0015): version vs command inventory "
+          "and CONTEXT baseline ==")
     version_text = pj.get("version", "")
     shipped_commands = frozenset(p.stem for p in (PKG / "commands").glob("*.md"))
     expected = _checks.expected_commands(version_text)
@@ -487,6 +579,23 @@ def validate_release_identity(pj: dict) -> None:
             False,
             f"version {version_text} has no declared command inventory "
             f"(ADR-0015); add an entry to COMMAND_INVENTORY in scripts/_checks.py",
+        )
+    # CONTEXT.md states the repository's release baseline as a current fact.
+    # It must name the version the manifests ship and have a release record;
+    # otherwise the document points at a boundary that no longer exists.
+    baseline = context_release_baseline()
+    check(baseline is not None,
+          "CONTEXT.md declares a release baseline "
+          "('Current repository release baseline: `vX.Y.Z`')")
+    if baseline is not None:
+        check(
+            baseline == version_text,
+            f"CONTEXT.md release baseline matches plugin.json version "
+            f"(context=v{baseline}, plugin=v{version_text})",
+        )
+        check(
+            (ROOT / "docs" / "releases" / f"v{baseline}.md").is_file(),
+            f"docs/releases/v{baseline}.md exists for the declared baseline",
         )
 
 
@@ -636,18 +745,18 @@ def validate_capability_claims() -> None:
 def validate_cordis_commands(npmj: dict) -> None:
     print("== design-playbook commands (P2 Cordis plugin registration) ==")
     # lib/index.js must register every shipped slash command from commands/*.md.
-    # A drift between COMMAND_NAMES and the shipped .md files would surface
-    # only at DSH runtime — fail-fast here.
+    # The inventory is derived from the directory at runtime; a literal list
+    # here would be the second owner this gate exists to stop.
     lib_index = PKG / "lib" / "index.js"
     check(lib_index.is_file(), "lib/index.js present (Cordis plugin entry)")
     if lib_index.is_file():
         lib_src = lib_index.read_text(encoding="utf-8")
         check("'skills'" in lib_src and "'commands'" in lib_src,
               "lib/index.js injects skills + commands")
-        for cmd_file in sorted((PKG / "commands").glob("*.md")):
-            cmd_name = cmd_file.stem
-            check(f"'{cmd_name}'" in lib_src,
-                  f"lib/index.js registers /{cmd_name}")
+        check("readdirSync(COMMANDS_DIR" in lib_src,
+              "lib/index.js derives the command inventory from commands/")
+        check("COMMAND_NAMES = [" not in lib_src,
+              "lib/index.js carries no hand-written command list")
         # The handler must use agent.followup (not inject/steer) — slash commands
         # are explicit user actions that open a turn.
         check("agent.followup" in lib_src or "invocation.agent.followup" in lib_src,
@@ -867,8 +976,14 @@ def validate_registry(banned: re.Pattern[str]) -> list[rules_registry.RuleEntry]
     # placeholder entries need the full three-state predicate + blocked exit.
     registry_path = PKG.joinpath(*rules_registry.RULES_PATH_PARTS)
     check(registry_path.is_file(), f"registry present: {registry_path.relative_to(ROOT)}")
-    registry_text = registry_path.read_text(encoding="utf-8") if registry_path.exists() else ""
-    registry_entries = rules_registry.parse_registry(registry_text)
+    registry_text = ""
+    registry_entries: list[rules_registry.RuleEntry] = []
+    if registry_path.is_file():
+        try:
+            registry_entries = rules_registry.load_registry(registry_path)
+            registry_text = rules_registry.load_registry_text(registry_path)
+        except rules_registry.RegistryLayoutError as exc:
+            check(False, f"registry layout loads: {exc}")
     registry_errors = rules_registry.validate_registry(registry_entries)
     _registry_craft_ids = tuple(
         entry.id for entry in registry_entries if entry.id.startswith("CRAFT-")
@@ -968,8 +1083,8 @@ def validate_registry(banned: re.Pattern[str]) -> list[rules_registry.RuleEntry]
 
     detector_ids = _registry_craft_ids[:8]
     check(
-        _registry_craft_ids[8:] == ("CRAFT-09", "CRAFT-10", "CRAFT-11"),
-        "CRAFT fixtures cover CRAFT-01..08; CRAFT-09/10/11 recorded as "
+        _registry_craft_ids[8:] == ("CRAFT-09", "CRAFT-10", "CRAFT-11", "CRAFT-12"),
+        "CRAFT fixtures cover CRAFT-01..08; CRAFT-09/10/11/12 recorded as "
         "registry-gated without example-fixture coverage",
     )
 
@@ -1112,12 +1227,11 @@ def validate_threshold_sources(entries: list[rules_registry.RuleEntry]) -> None:
 
 
 def validate_registry_split(entries: list[rules_registry.RuleEntry]) -> None:
-    """V-4: the registry's own split clause, enforced."""
+    """V-4: the registry's own split clause, measured on the real layout."""
     print("\n== Registry split clause (V-4) ==")
     groups = {entry.fields.get("capability-domain", "") for entry in entries}
-    single_file = True  # one rules.md until the split lands; the split replaces this check
     check(
-        not (single_file and (len(entries) > 30 or len(groups) > 3)),
+        not rules_registry.registry_split_errors(entries),
         f"registry within the single-file limits ({len(entries)} entries <= 30, "
         f"{len(groups)} capability-domain group(s) <= 3), or split",
     )
@@ -1579,9 +1693,11 @@ CHECKS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("validate_bundled_mcp", (), ()),
     ("validate_marketplace_catalog", ("mj",), ()),
     ("validate_codex_manifest", ("pj",), ("claude_version",)),
+    ("validate_generated_artifacts", (), ()),
     ("validate_adapter_drift", (), ()),
     ("validate_publish_manifest", ("claude_version",), ("npmj",)),
     ("validate_skill_frontmatter", (), ()),
+    ("validate_isolated_evaluator", (), ()),
     ("validate_command_frontmatter", (), ()),
     ("validate_release_identity", ("pj",), ()),
     ("validate_capability_claims", (), ()),

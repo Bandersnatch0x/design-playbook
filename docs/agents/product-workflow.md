@@ -16,7 +16,7 @@
 1. 已有产品做 UI build/fix 时先 `design-baseline?`：`prepare` → 确认/waiver → `verify`；门禁工件仅为 `design-baseline/state.json`；缺失或过期则从第一方 UI 生成草稿，确认或显式 waiver 后才能 Fill（ADR-0012）
 2. 有截图/URL/设计稿/产品类比时跑 `reference-intake?`（`.scratch/<run>/reference/`；非 gate，ADR-0011）
 3. L5/L6 `spec.md`（缺则先 ux-spec，并消费 reference 功能约束；有则 plan 轻量交接）
-4. 写码前 decision report（`ui-picker` 止于 report；引用 project `DESIGN.md` 路径 + hash，并消费 reference 视觉线索）
+4. 写码前 decision report（`ui-picker` 止于 report；引用 project `DESIGN.md` 路径 + hash，并消费 reference 视觉线索；记录 brief 贴合、信息顺序、交互完成度、产品特异性和视觉克制五项预检）
 5. 可选 `preview*`（MCP `preview_prototype` 存在才跑；确认后才进 Fill；G5 条件 gate）
 6. point-back 验收；可选 `observe*` 在 craft 后、验收前从宿主运行态采集 criterion-addressable 证据（manifest bind，ledger observed 引用 `evidence/` 工件；G6 条件 gate）
 7. blocking 回流声明层
@@ -45,9 +45,10 @@
 
 - **档位**：每个 run 的 `plan.md` 头部必写 `run-profile` 结构化块（tier P1|P2|P3 + 判据核对 + 跳过清单 + 升档事件）；升档自动、降档需用户；G12 机器复盘。
 - **成形**：`ux-spec` S0-S6 会话工件 `.scratch/<run>/shaping/`（shaping-log.jsonl + 派生 queue.json），G9 校验出口。
-- **规则**：注册表 `skills/design-playbook/references/rules.md`（G8 产品级 + run 级共享解析器）；项目级治理日志 `rules-governance.jsonl`（仅用户决定性事件）。
-- **设计决策**：decision-report 顶块后追加 DD 条目块（R/C/E 三档，G10）；E 档确认搭乘 preview 事务。
-- **评审**：point-back 六块报告（+Positive/Coverage/Limitations）+ `invalidated:` 失效集 + finding 附加字段；G11 消费 Coverage statement（P3 档强制五态×页面采样矩阵块）。
+- **规则**：注册表 `skills/design-playbook/references/rules.md`（索引，条目分片在同目录 `rules/`；G8 产品级 + run 级共享解析器）；项目级治理日志 `rules-governance.jsonl`（仅用户决定性事件）。
+- **设计决策**：decision-report 顶块后记录五项决策预检，再追加 DD 条目块（R/C/E 三档，G10）；E 档确认搭乘 preview 事务。预检只记录，不新增门禁或强制升档。
+- **craft 检查**：复用现有检查强度和 status 权限。S3 / fact 硬项不能逐 run 豁免，适用的 S2 豁免必须绑定规则版本、理由与证据，S1 观察和 S0 正向/信息记录不阻塞。`CRAFT-12` 默认模板信号为 advisory protocol-check，与 `DECIDE-01` 的方向选择检查分工。圆角、边界、图标、hover 和动效的值检查以项目 token 为准，详见 [craft 参考](../../packages/design-playbook/skills/craft-guard/references/craft.md#craft-value-checks)。
+- **评审**：point-back 六块报告（+Positive/Coverage/Limitations）+ `invalidated:` 失效集 + finding 附加字段；G11 消费 Coverage statement（P3 档强制五态×页面采样矩阵块）。[域覆盖](../../packages/design-playbook/skills/ui-evaluator/references/rubric.md#domain-coverage) 按注册表家族顺序逐项记录 `reviewed / not reviewed / blocked` 与理由；Coverage 的未审域行和 Limitations 保留所有缺口，不改变现有 verdict。
 - **示例**：`packages/design-playbook/examples/`（export-entry P2 / export-upgrade P3 / dogfood S6 自举全链 / rules-governance 治理走查）。
 
 ## Release gate

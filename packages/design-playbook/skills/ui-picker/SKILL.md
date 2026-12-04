@@ -73,7 +73,32 @@ risks: …
 
 `baseline-changes: none` tolerates a trailing same-line note (the machine face reads the `none` value token). Substantive commentary goes on its own line instead.
 
-**Done when:** the report exists, records the bound baseline or explicit waiver, and coding has not started without it. Machine check right after writing the report: `python scripts/g10_design_decisions.py .scratch/<run>/decision-report.md`, do not wait for the end-of-run `validate_run.py` sweep.
+**Done when:** the report exists, records the bound baseline or explicit waiver, carries the precheck lines below, and coding has not started without it. Machine check right after writing the report: `python scripts/g10_design_decisions.py .scratch/<run>/decision-report.md`, do not wait for the end-of-run `validate_run.py` sweep.
+
+#### Precheck (record-only)
+
+After the existing top block and before any DD entry, record the five precheck dimensions below. Use the available brief, baseline, region plan, and candidate descriptions. Do not claim rendered inspection before Fill. These record-only checks add no gate and never change a DD tier.
+
+| Dimension | Judgment question |
+| --- | --- |
+| Brief fit | Does every region and material style choice trace to a named brief fact or contract field? |
+| Information order | Does the reading order match the order in which the user makes decisions in this task? |
+| Action completeness | Does each primary action have its next state and a recovery path? |
+| Product specificity | Would this same shell and component set serve an unrelated brief unchanged? |
+| Visual restraint | Does emphasis stay inside the declared hierarchy budget? |
+
+Each line takes `pass`, `at-risk`, or `not-applicable`, plus one sentence of evidence. `not-applicable` needs an observable reason.
+
+```text
+precheck:
+  brief-fit: pass — <evidence>
+  information-order: at-risk — <evidence>
+  action-completeness: pass — <evidence>
+  product-specificity: at-risk — <evidence>
+  visual-restraint: not-applicable — <reason>
+```
+
+Keep each `at-risk` result in the report's risks line with its evidence. A risk is not proof of a default template. When comparison shows the same composition would serve an unrelated brief unchanged, revisit the candidate deck and add a brief-specific alternative. Compare it within the existing DD tier and answer `DECIDE-01@1` for compare or explore entries.
 
 #### DD entry blocks (append after the top block)
 
@@ -88,6 +113,12 @@ The top block above is the Fill consumption face and stays byte-identical. When 
 Every compare or explore entry answers the **Anti-default check** with brief-specific facts inside the entry. Ask "is this the direction I would produce for any similar brief?" Signals and the dated default observations live in `DECIDE-01@1` ([`../design-playbook/references/rules.md`](../design-playbook/references/rules.md)). Record-tier entries and point-fix runs are exempt. An explore entry's rationale also names the direction's **Memorable element**, the one thing this direction is remembered by.
 
 Baseline-internal small choices never trigger full exploration. E-tier confirmation rides the preview transaction when the adapter is present (`options` = candidate labels, `report_ref` = this report; link the entry to the transaction `decision_id`). When absent, record `kind: user` + `report-batch` in the entry's confirmation block. R3 challenges revise by a new entry that `supersedes` the retired one, history is never rewritten. `scripts/g10_design_decisions.py` (G10, via `validate_run.py`) checks the machine face.
+
+### 5. State coverage enumeration
+
+Before acceptance, enumerate the reachable states on a **temporary route** that is not part of the shipped route table, and render `empty`, `loading`, `error`, `permission`, and `dense`. Each render yields one **candidate L6 evidence row** — criterion text plus artifact path — for `ux-spec` to declare and `ui-evaluator` to accept or reject. A state that cannot be rendered records an observable gap reason instead of disappearing.
+
+**Done when:** each of the five states has a render path or an observable gap reason. This is the step that keeps "happy path only" from arriving at acceptance; the resulting observable routes home through the recirculate map's R2 row, never a fresh penalty.
 
 ### Branch, structure still open
 

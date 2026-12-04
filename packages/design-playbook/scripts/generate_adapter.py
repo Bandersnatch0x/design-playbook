@@ -7,7 +7,15 @@ Usage:
   python packages/design-playbook/scripts/generate_adapter.py --list
 
 Tier-1 agents (codex) regenerate committed snapshots inside the package.
-Tier-2/3 agents write into --out (defaults to cwd of the caller).
+Tier-2/3 agents write into --out (defaults to cwd of the caller).  A row that
+declares a skills landing (``row.skills_landing``, T-151 / I12) also receives
+the portable skills tree there, unless the target is the package itself.
+
+``--list`` also shows the package-wide bundles available besides the matrix
+rows.  A bundle is one layout many hosts read, addressed by its own name
+rather than by a matrix row (``agent-plugins`` = ``plugin.json`` +
+``mcp.json``; ``agents-marketplace`` = the second layout's catalog); a dead
+matrix row emits nothing at all.
 
 Dry-run prints a JSON manifest to stdout:
   {"agent": "...", "version": "...", "files": [{"path": "...", "sha256": "..."}]}
@@ -34,6 +42,9 @@ _TEMPLATES_DIR = _SCRIPTS_DIR / "adapter_templates"
 sys.path.insert(0, str(_SCRIPTS_DIR))
 import adapter_markers as markers  # noqa: E402
 from adapter_matrix import MATRIX, AgentRow, get_agent  # noqa: E402
+# One frontmatter reading rule, shared with scripts/validate.py, so a file
+# cannot pass one parser and be dropped by the other.
+from frontmatter import parse_frontmatter  # noqa: E402
 
 
 
@@ -56,18 +67,8 @@ def _get_version() -> str:
 
 
 def _parse_fm(text: str) -> tuple[dict[str, str], str]:
-    """Parse YAML-lite frontmatter (single-line values only). Returns (meta, body)."""
-    if not text.startswith("---"):
-        return {}, text
-    parts = text.split("---", 2)
-    if len(parts) < 3:
-        return {}, text
-    meta: dict[str, str] = {}
-    for line in parts[1].splitlines():
-        m = re.match(r"^([\w-]+):\s*(.+)$", line)
-        if m:
-            meta[m.group(1)] = m.group(2).strip()
-    return meta, parts[2].lstrip("\n")
+    """Parse YAML-lite frontmatter through the shared rule."""
+    return parse_frontmatter(text)
 
 
 def _read_skills() -> list[dict]:
@@ -281,10 +282,13 @@ def _sha256(content: str) -> str:
 
 
 
+_REPO_URL = "https://github.com/Bandersnatch0x/design-playbook"
+_AUTHOR_URL = "https://github.com/Bandersnatch0x"
+
 _CODEX_PLUGIN_EXTRA = {
-    "author_url": "https://github.com/Bandersnatch0x",
-    "homepage": "https://github.com/Bandersnatch0x/design-playbook",
-    "repository": "https://github.com/Bandersnatch0x/design-playbook",
+    "author_url": _AUTHOR_URL,
+    "homepage": _REPO_URL,
+    "repository": _REPO_URL,
     "skills": "./skills/",
     "mcpServers": "./.codex-plugin/mcp.json",
     "interface": {
@@ -677,10 +681,264 @@ def _zed_files(version: str, out_dir: Path) -> list[tuple[str, str]]:
 
 
 
-# Dedicated renderers for agents whose platform surface rises above the
-# AGENTS.md floor (Tier 1/2 today).  Tier membership lives in the matrix, not
-# here: a matrix row absent from this map automatically falls back to the
-# floor renderer, so adding an agent = adding a matrix row (ADR-0042).
+# --- Package-wide bundles (T-149 / S4) -------------------------------------
+# One portable plugin layout — ``plugin.json`` + ``mcp.json`` at the plugin
+# root, with ``skills/`` and the MCP servers at fixed sibling paths — that a
+# host reading that layout can install from a single directory.  This is an
+# *additional* face: the Claude layout (``.claude-plugin/``) and the per-host
+# renderers above are untouched.  A bundle is not a matrix row (it serves many
+# hosts at once), so it is addressed by its own name and its declared surface
+# list is derived from the matrix.
+#
+# The manifest schema is closed.  Everything the format defines lives in the
+# fixed component paths; only the portable metadata fields may appear at the
+# top level, and our non-portable build metadata stays under a reverse-domain
+# extension namespace that clients are required to ignore.
+_AGENT_PLUGINS_PLUGIN_SCHEMA = (
+    "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+)
+_AGENT_PLUGINS_MCP_SCHEMA = (
+    "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
+)
+_AGENT_PLUGINS_NAMESPACE = "io.github.bandersnatch0x.design-playbook"
+
+#: The fixed component paths the portable layout references, relative to the
+#: plugin root, with the filesystem kind each must resolve to.  A missing path
+#: makes the emitted manifest metadata whose targets do not exist; a present
+#: path of the wrong kind (a regular file named ``skills``, a directory named
+#: ``server.py``) is equally unusable, so both are refused.
+_AGENT_PLUGINS_REQUIRED_KINDS: tuple[tuple[str, str], ...] = (
+    ("skills", "directory"),
+    ("mcp/preview/server.py", "regular file"),
+    ("mcp/evidence/server.py", "regular file"),
+)
+
+def _agent_surface_entries() -> list[dict]:
+    """The surface list the bundle declares — derived from the matrix.
+
+    Every row the generator would emit an adapter for, with its tier and
+    lifecycle status.  Native rows (the host consumes the package directly)
+    and dead rows (no host left to run it) are absent, so the bundle cannot
+    advertise a surface the generator itself refuses to serve.
+    """
+    return [
+        {"id": row.agent, "tier": row.tier, "status": row.status}
+        for row in MATRIX
+        if _renderer_for(row) is not None
+    ]
+
+
+def _render_agent_plugins_json(version: str) -> str:
+    """The portable manifest — only the closed schema's fields.
+
+    Components are *not* declared here: the format discovers skills from
+    ``skills/`` and MCP servers from ``mcp.json``, and any other top-level
+    field is a schema violation.  The surface list is our own build metadata,
+    so it rides in ``extensions`` under a reverse-domain namespace that
+    clients must ignore — portable, and outside the portable core.
+    """
+    src = _read_claude_plugin()
+    data = {
+        "$schema": _AGENT_PLUGINS_PLUGIN_SCHEMA,
+        "name": src["name"],
+        "version": version,
+        "description": src["description"],
+        "author": {"name": src["author"]["name"], "url": _AUTHOR_URL},
+        "homepage": _REPO_URL,
+        "repository": _REPO_URL,
+        "license": src["license"],
+        "keywords": src["keywords"],
+        "extensions": {
+            _AGENT_PLUGINS_NAMESPACE: {"agents": _agent_surface_entries()},
+        },
+    }
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def _render_agent_plugins_mcp_json() -> str:
+    """The portable MCP config — ``$schema`` + closed stdio server variants.
+
+    ``cwd`` is omitted (the format defaults it to the plugin root) and paths
+    are ``${PLUGIN_ROOT}``-rooted, the only form that resolves in a client
+    that installs the package anywhere.  ``timeout`` is a Claude-only field
+    with no portability: a closed-variant client would reject the entry.
+
+    ``env`` is omitted too: portable clients expand only ``${PLUGIN_ROOT}``
+    and ``${PLUGIN_DATA}``, so a ``${DESIGN_PLAYBOOK_RUN_ROOT:-}`` template
+    would reach the server literally — overriding a host that did set the
+    variable with a non-path, and reading as "set" rather than unset.  A
+    caller that needs a run root passes it explicitly; inheriting one from
+    the host must keep working.
+    """
+    data = {
+        "$schema": _AGENT_PLUGINS_MCP_SCHEMA,
+        "mcpServers": {
+            "design-playbook-preview": {
+                "type": "stdio",
+                "command": "python",
+                "args": ["${PLUGIN_ROOT}/mcp/preview/server.py"],
+            },
+            "design-playbook-evidence": {
+                "type": "stdio",
+                "command": "python",
+                "args": ["${PLUGIN_ROOT}/mcp/evidence/server.py"],
+            },
+        },
+    }
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def _check_agent_plugins_root(out_dir: Path) -> None:
+    """Refuse a target that cannot host the layout's fixed component paths.
+
+    The manifest names no components — clients find them at conventions — so
+    a render into a directory without ``skills/`` or the MCP server files
+    produces a manifest whose plugin has nothing to load.  A present but
+    wrong-kind entry (a regular file named ``skills``, a directory named
+    ``server.py``) is just as unusable — the published format treats such a
+    fixed location as an invalid component — so both are refused.  The kind
+    check follows links, so a symlink resolving inside the root stays a
+    legitimate directory or file; containment itself is the client's §4.1
+    obligation, not a new prohibition here.
+    """
+    problems: list[str] = []
+    for rel, expected in _AGENT_PLUGINS_REQUIRED_KINDS:
+        path = out_dir / rel
+        right_kind = path.is_dir() if expected == "directory" else path.is_file()
+        if right_kind:
+            continue
+        if path.exists():
+            problems.append(f"{rel} must be a {expected}")
+        else:
+            problems.append(f"{rel} is missing (expected a {expected})")
+    if problems:
+        raise ValueError(
+            f"agent-plugins: {out_dir} is not a complete package root — "
+            + "; ".join(problems)
+            + "; the portable layout references the package's skills/ and "
+            "mcp/*/server.py in place, so render into the package root "
+            "(or a copy of it)"
+        )
+
+
+def _agent_plugins_files(version: str, out_dir: Path) -> list[tuple[str, str]]:
+    """Portable plugin layout: ``plugin.json`` + ``mcp.json``.
+
+    ``skills/`` is referenced in place, not copied — the package's skills
+    directory is the SSOT (ADR-0004) and a rendered copy would be a second
+    inventory to keep in sync.  ``out_dir`` is therefore not a scratch
+    directory: it must be the package root the manifest describes.
+    """
+    _check_agent_plugins_root(out_dir)
+    return [
+        ("plugin.json", _render_agent_plugins_json(version)),
+        ("mcp.json", _render_agent_plugins_mcp_json()),
+    ]
+
+
+
+# --- Install landing and the second marketplace layout (T-151 / I12) --------
+# ``init`` lays the portable surfaces into the consuming project.  The landing
+# directory is a matrix fact (``AgentRow.skills_landing``) and the catalog's
+# identity is the canonical manifest, so neither is re-typed into a second
+# inventory that then drifts from the rows (ADR-0042, ADR-0004).
+
+#: The second marketplace layout's catalog — the ``.agents/plugins`` face the
+#: non-Claude hosts read, beside the Claude ``.claude-plugin`` one.
+_AGENTS_MARKETPLACE = ".agents/plugins/marketplace.json"
+
+
+def _install_landing_files(version: str, row: AgentRow) -> list[tuple[str, str]]:
+    """``<landing>/<skill>/…`` for *row* — the skill tree, as hosts read it.
+
+    The whole skill directory travels, not just ``SKILL.md``: each skill
+    points at its own ``references/*`` by relative path, so a landing without
+    them is a skill whose links are already broken.  Reference files are
+    copied verbatim; only ``SKILL.md`` takes the generated-by header, since
+    that is the file whose frontmatter the reading hosts parse.
+
+    Only the package's own skill directories are written: ``.agents/skills/``
+    is a shared project directory, so a skill the project brought itself keeps
+    its name and its files.  A row with no landing point
+    (``skills_landing is None``) emits nothing.
+    """
+    landing = row.skills_landing
+    if landing is None:
+        return []
+    header = markers.generated_by_html(version)
+    skills_root = _PKG_DIR / "skills"
+    files: list[tuple[str, str]] = []
+    for skill_dir in sorted(d for d in skills_root.iterdir() if d.is_dir()):
+        for path in sorted(skill_dir.rglob("*")):
+            if not path.is_file() or "__pycache__" in path.parts:
+                continue
+            rel = path.relative_to(skills_root).as_posix()
+            text = path.read_text(encoding="utf-8")
+            if path.name == "SKILL.md":
+                text = _header_after_frontmatter(text, header)
+            files.append((f"{landing}/{rel}", text))
+    return files
+
+
+def _render_agents_marketplace(version: str) -> str:
+    """The second marketplace layout's catalog — the ``.agents/plugins`` face.
+
+    One package identity, read from the same manifest the Claude catalog and
+    every adapter render from, written in the shape that face expects.  The
+    file used to be hand-typed beside its Claude twin, which is how the two
+    publish surfaces drift; generating it means the identity has one source
+    and the drift gate can see it (T-151 / I12).
+
+    The *surface* list deliberately lives one level down, in the portable
+    bundle's ``plugin.json``: that format's vocabulary excludes agents from
+    its catalogs, so listing them here would be an unknown key in a manifest
+    a foreign host parses.  ``version`` is unused for the same reason the
+    committed file carries none — this catalog has no version field.
+    """
+    src = _read_claude_plugin()
+    data = {
+        "name": src["name"],
+        "interface": {"displayName": src["name"]},
+        "plugins": [
+            {
+                "name": src["name"],
+                "source": {"source": "local", "path": "./packages/design-playbook"},
+                "policy": {
+                    "installation": "AVAILABLE",
+                    "authentication": "ON_INSTALL",
+                },
+                "category": "Design",
+            }
+        ],
+    }
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def _agents_marketplace_files(version: str, out_dir: Path) -> list[tuple[str, str]]:
+    """``.agents/plugins/marketplace.json`` relative to the project root.
+
+    ``out_dir`` is unused: the file's location is the convention, not a
+    choice — it must sit beside ``plugins/`` for the host to find it.
+    """
+    return [(_AGENTS_MARKETPLACE, _render_agents_marketplace(version))]
+
+
+_BUNDLE_RENDERERS: dict[str, Renderer] = {
+    "agent-plugins": _agent_plugins_files,
+    "agents-marketplace": _agents_marketplace_files,
+}
+
+#: Bundles with a committed snapshot at the package root, so the drift gate
+#: covers them exactly like a tier-1 row.  ``agent-plugins`` is here because
+#: its manifest is shipped verbatim to portable clients; the marketplace
+#: catalog lives outside the package and is checked by its generator test.
+SNAPSHOT_BUNDLES: tuple[str, ...] = ("agent-plugins",)
+
+
+# Dedicated renderers by name.  Which rows use which renderer is a matrix
+# fact (``AgentRow.renderer``); a Tier-1/2 row cannot be built without one,
+# so "declared a tier" and "has the output surface" cannot drift apart
+# (ADR-0042).  This map only binds a name to its implementation.
 _SPECIALIZED_RENDERERS: dict[str, Renderer] = {
     "codex": _codex_files,
     "cursor": _cursor_files,
@@ -695,13 +953,43 @@ _SPECIALIZED_RENDERERS: dict[str, Renderer] = {
 def _renderer_for(row: AgentRow) -> Renderer | None:
     """Resolve *row* to a renderer from matrix properties, not name lists.
 
-    Native rows (the host platform consumes the package directly) resolve to
-    None — the generator emits nothing for them.  Every other row uses its
-    dedicated renderer when one exists, else the shared AGENTS.md floor.
+    Native rows (the host platform consumes the package directly) and dead
+    rows (the product is gone) both resolve to None — the generator emits
+    nothing for either, for two different reasons.  A row that names a
+    renderer uses it; a row that names none is a Tier-3 row and uses the
+    shared AGENTS.md floor.
     """
-    if row.native:
+    if row.native or not row.generates:
         return None
-    return _SPECIALIZED_RENDERERS.get(row.agent, _agents_md_floor_files)
+    if row.renderer is None:
+        return _agents_md_floor_files
+    renderer = _SPECIALIZED_RENDERERS.get(row.renderer)
+    if renderer is None:
+        raise ValueError(
+            f"agent {row.agent!r} names an unknown renderer: {row.renderer!r}"
+        )
+    return renderer
+
+
+def _bundle_entries(
+    name: str, out_dir: Path | None
+) -> tuple[str, Path, list[tuple[str, str]]]:
+    """Same seam for a package-wide bundle, addressed by its own name.
+
+    Bundles default to cwd (they are laid down in the consuming project, like
+    Tier-2/3 output) and have no matrix row, so they cannot be reached through
+    the row path.  A snapshot bundle is the exception: its committed home is
+    the package root, which is also the only directory whose ``skills/`` and
+    ``mcp/`` its manifest can truthfully describe.
+    """
+    renderer = _BUNDLE_RENDERERS.get(name)
+    if renderer is None:
+        raise ValueError(f"unknown agent: {name!r}")
+    if out_dir is None:
+        out_dir = _PKG_DIR if name in SNAPSHOT_BUNDLES else Path.cwd()
+    target = out_dir
+    version = _get_version()
+    return version, target, renderer(version, target)
 
 
 def render_entries(
@@ -715,7 +1003,14 @@ def render_entries(
     """
     row = get_agent(agent)
     if row is None:
-        raise ValueError(f"unknown agent: {agent!r}")
+        return _bundle_entries(agent, out_dir)
+
+    if not row.generates:
+        hint = f"; successor: {row.successor}" if row.successor else ""
+        raise NotImplementedError(
+            f"{agent!r} is {row.status}: the product no longer exists, so the "
+            f"generator emits no adapter{hint}"
+        )
 
     renderer = _renderer_for(row)
     if renderer is None:
@@ -728,14 +1023,25 @@ def render_entries(
         out_dir = _PKG_DIR if row.tier == 1 else Path.cwd()
 
     version = _get_version()
-    return version, out_dir, renderer(version, out_dir)
+    files = renderer(version, out_dir)
+    # A consuming project also gets the portable skills landing, when the row
+    # declares one (``skills_landing``: absent for the native row and for the
+    # Tier-3 floor); the package itself never does.  A Tier-1 snapshot is
+    # regenerated *inside* the package
+    # (``--out PKG``), which is a maintainer target rather than a project that
+    # hosts read: a project-level ``.agents/`` tree there would collide with
+    # the repository's own ignored ``.agents/`` area and could never ship.
+    if out_dir.resolve() != _PKG_DIR:
+        files = _install_landing_files(version, row) + files
+    return version, out_dir, files
 
 
 def render(agent: str, out_dir: Path | None = None, *, dry_run: bool = False) -> dict:
     """Render adapter artifacts for *agent*. Returns the manifest dict.
 
     When *dry_run* is True, no files are written.
-    Tier-1 agents default out_dir to PKG; Tier-2/3 default to cwd.
+    Tier-1 agents and snapshot bundles default out_dir to PKG; Tier-2/3
+    agents default to cwd.
     """
     version, out_dir, files = render_entries(agent, out_dir)
 
@@ -762,7 +1068,12 @@ def render(agent: str, out_dir: Path | None = None, *, dry_run: bool = False) ->
 def _list_agents() -> None:
     for row in MATRIX:
         renderer_note = "(renderer ready)" if _renderer_for(row) is not None else ""
-        print(f"  {row.agent:<20} tier={row.tier}  {renderer_note}".rstrip())
+        status_note = "" if row.status == "active" else f"[{row.status}]"
+        print(
+            f"  {row.agent:<20} tier={row.tier}  {status_note} {renderer_note}".rstrip()
+        )
+    for name in _BUNDLE_RENDERERS:
+        print(f"  {name:<20} bundle       (renderer ready)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -778,7 +1089,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--out",
         metavar="DIR",
-        help="Output directory (default: PKG for Tier-1, cwd for Tier-2/3)",
+        help="Output directory (default: PKG for Tier-1 and snapshot bundles, cwd otherwise)",
     )
     parser.add_argument(
         "--dry-run",

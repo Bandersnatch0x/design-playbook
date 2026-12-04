@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -57,6 +58,16 @@ class ValidateGateTests(unittest.TestCase):
         # ROOT/.claude-plugin/marketplace.json and the Codex/agents catalog
         # at ROOT/.agents/plugins/marketplace.json (ADR-0009 dual-publish).
         shutil.copytree(ROOT / ".claude-plugin", self.root / ".claude-plugin")
+        # The generated-artifact register names the gate that keeps each
+        # artifact honest, and the fixture must carry those gate files or the
+        # register check would fail on a legitimate partial tree.
+        (self.root / "tests").mkdir()
+        for gate in (
+            "test_adapter_drift.py",
+            "test_adapter_generator.py",
+            "test_ui_shared_parity.py",
+        ):
+            shutil.copy2(ROOT / "tests" / gate, self.root / "tests" / gate)
         # Private plans and tickets are not validator inputs.
         (self.root / ".agents" / "plugins").mkdir(parents=True)
         shutil.copy2(
@@ -69,13 +80,40 @@ class ValidateGateTests(unittest.TestCase):
         shutil.copy2(ROOT / "README-zh.md", self.root / "README-zh.md")
         shutil.copy2(ROOT / "AGENTS.md", self.root / "AGENTS.md")
         shutil.copy2(ROOT / "CONTEXT.md", self.root / "CONTEXT.md")
+        # The release-identity gate reads CONTEXT.md's declared baseline and
+        # requires the matching release record to exist.
+        self.version = json.loads(
+            (self.root / "packages" / "design-playbook" / ".claude-plugin"
+             / "plugin.json").read_text(encoding="utf-8"))["version"]
+        record = self.root / "docs" / "releases" / f"v{self.version}.md"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "docs" / "releases" / f"v{self.version}.md", record)
         # The own-UI self-audit (V-6) reads the workbench's shipped style sheet.
         workbench_css = (
             "packages/design-playbook-workbench/design_playbook_workbench/web/app.css"
         )
-        (self.root / workbench_css).parent.mkdir(parents=True)
+        (self.root / workbench_css).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / workbench_css, self.root / workbench_css)
         shutil.copy2(ROOT / WORKBENCH_TOKENS, self.root / WORKBENCH_TOKENS)
+        # The register also names the workbench's shared-copy lock artifact.
+        workbench_lock = (
+            "packages/design-playbook-workbench/design_playbook_workbench/web/"
+            "dpbui.lock.json"
+        )
+        shutil.copy2(ROOT / workbench_lock, self.root / workbench_lock)
+        # ...and the generated client route table with its drift gate.
+        shutil.copy2(
+            ROOT / "packages/design-playbook-workbench/design_playbook_workbench/"
+            "web/routes.js",
+            self.root / "packages/design-playbook-workbench/"
+            "design_playbook_workbench/web/routes.js",
+        )
+        workbench_tests = self.root / "packages/design-playbook-workbench/tests"
+        workbench_tests.mkdir(parents=True)
+        shutil.copy2(
+            ROOT / "packages/design-playbook-workbench/tests/test_client_routes.py",
+            workbench_tests / "test_client_routes.py",
+        )
 
     def tearDown(self) -> None:
         self.temp.cleanup()
@@ -191,6 +229,49 @@ class ValidateGateTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("pin COPY-02@2", result.stdout)
 
+    def rewrite_release_baseline(self, version: str | None) -> None:
+        """Point CONTEXT.md's baseline at ``version`` (None removes the line)."""
+        context = self.root / "CONTEXT.md"
+        text = context.read_text(encoding="utf-8")
+        replacement = ("" if version is None
+                       else f"Current repository release baseline: `v{version}`")
+        text, count = re.subn(
+            r"Current repository release baseline: `v[0-9.]+`",
+            replacement, text, count=1,
+        )
+        self.assertEqual(count, 1)
+        context.write_text(text, encoding="utf-8")
+
+    def test_release_baseline_drift_from_the_manifest_fails(self) -> None:
+        self.rewrite_release_baseline("0.0.1")
+
+        result = self.validate()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            f"CONTEXT.md release baseline matches plugin.json version "
+            f"(context=v0.0.1, plugin=v{self.version})", result.stdout)
+
+    def test_release_baseline_without_a_release_record_fails(self) -> None:
+        # Version agrees with the manifest; the record the document links to
+        # is the thing missing, so this isolates the second half of the check.
+        (self.root / "docs" / "releases" / f"v{self.version}.md").unlink()
+
+        result = self.validate()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            f"docs/releases/v{self.version}.md exists for the declared baseline",
+            result.stdout)
+
+    def test_release_baseline_removed_from_context_fails(self) -> None:
+        self.rewrite_release_baseline(None)
+
+        result = self.validate()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("CONTEXT.md declares a release baseline", result.stdout)
+
     def test_codex_routing_pointer_drift_fails(self) -> None:
         self._rewrite_codex_prompt("`run_profile.py route`", "a host-local guess")
 
@@ -239,8 +320,9 @@ class ValidateGateTests(unittest.TestCase):
         # gate: adding/removing/re-tiering a row requires a revision
         # decision first.
         self._mutate_matrix(
-            'AgentRow(agent="zed", tier=2),',
-            'AgentRow(agent="zed", tier=2),\n    AgentRow(agent="generic", tier=2),',
+            'AgentRow(agent="zed", tier=2, renderer="zed"),',
+            'AgentRow(agent="zed", tier=2, renderer="zed"),\n'
+            '    AgentRow(agent="generic", tier=2, renderer="generic"),',
         )
         self._mutate_matrix(
             '    "trae",\n    "generic",\n)',
@@ -459,10 +541,8 @@ class ValidateGateTests(unittest.TestCase):
         self.assertIn("VALIDATION FAILED", result.stdout)
 
     def test_registry_enum_drift_fails(self) -> None:
-        registry = (
-            self.root / "packages" / "design-playbook" / "skills"
-            / "design-playbook" / "references" / "rules.md"
-        )
+        registry = self._pkg("skills", "design-playbook", "references",
+                             "rules", "craft.md")
         text = registry.read_text(encoding="utf-8")
         self.assertIn("id: CRAFT-01", text)
         registry.write_text(
@@ -501,21 +581,28 @@ class ValidateGateTests(unittest.TestCase):
         self.assertIn("SKILL.md restates no duration threshold (found", result.stdout)
 
     def test_measured_threshold_without_threshold_line_fails(self) -> None:
-        self._edit(self._pkg("skills", "design-playbook", "references", "rules.md"),
+        self._edit(self._pkg("skills", "design-playbook", "references",
+                             "rules", "perf.md"),
                    "threshold: placeholder-from = 300ms; indicator-from = 2s; timeout-at = 10s\n", "")
         result = self.validate()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("PERF-01: measured-threshold entry has no threshold field", result.stdout)
 
     def test_thirty_first_registry_entry_trips_the_split_clause(self) -> None:
-        registry = self._pkg("skills", "design-playbook", "references", "rules.md")
-        text = registry.read_text(encoding="utf-8")
-        start = text.index("## CRAFT-11 — ")
-        extra = text[start:].replace("CRAFT-11", "CRAFT-12")
-        registry.write_text(text.rstrip("\n") + "\n\n" + extra, encoding="utf-8")
+        # 真实注册表已有 31 条；合为单文件后校验器必须报告超过分拆上限。
+        references = self._pkg("skills", "design-playbook", "references")
+        parts = sorted((references / "rules").glob("*.md"))
+        self.assertTrue(parts)
+        text = "\n\n".join(part.read_text(encoding="utf-8") for part in parts)
+        (references / "rules.md").write_text(text, encoding="utf-8")
         result = self.validate()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("FAIL  registry within the single-file limits (31 entries", result.stdout)
+
+    def test_split_layout_satisfies_the_split_clause(self) -> None:
+        result = self.validate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ok    registry within the single-file limits (31 entries", result.stdout)
 
     def test_external_name_in_a_skill_fails(self) -> None:
         craft = self._pkg("skills", "craft-guard", "references", "craft.md")
@@ -827,7 +914,8 @@ class ValidateGateTests(unittest.TestCase):
     def test_self_audit_reads_the_registry_floor(self) -> None:
         # Read-through: raise the registry's text floor and a token pair that
         # passes today (muted on surface, 7.2:1 in dark) starts failing.
-        self._edit(self._pkg("skills", "design-playbook", "references", "rules.md"),
+        self._edit(self._pkg("skills", "design-playbook", "references",
+                             "rules", "a11y.md"),
                    "text-contrast >= 4.5:1", "text-contrast >= 7.5:1")
         result = self.validate()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -904,10 +992,8 @@ class ValidateGateTests(unittest.TestCase):
     def test_registry_reference_drift_fails(self) -> None:
         # G8 reference existence: related/overrides/supersedes must resolve
         # to registry ids with pinned versions.
-        registry = (
-            self.root / "packages" / "design-playbook" / "skills"
-            / "design-playbook" / "references" / "rules.md"
-        )
+        registry = self._pkg("skills", "design-playbook", "references",
+                             "rules", "craft.md")
         text = registry.read_text(encoding="utf-8")
         self.assertIn("related: CRAFT-06@1", text)
         registry.write_text(
@@ -1018,8 +1104,9 @@ class ValidateGateTests(unittest.TestCase):
         # ADR-0040 positioning: the Codex picker copy is a leading truncation
         # of the canonical description. Template and snapshot can drift
         # together -- that is how the pre-0.24 framing survived the pinned
-        # description trio -- so this counterexample moves all four published
-        # description sites in place and leaves the adapter drift gate clean.
+        # description trio -- so this counterexample moves every published
+        # description site in place (including the generated portable
+        # manifest, T-156) and leaves the adapter drift gate clean.
         source = (
             self.root / "packages" / "design-playbook"
             / ".claude-plugin" / "plugin.json"
@@ -1030,6 +1117,7 @@ class ValidateGateTests(unittest.TestCase):
             "packages/design-playbook/.claude-plugin/plugin.json",
             "packages/design-playbook/.codex-plugin/plugin.json",
             "packages/design-playbook/package.json",
+            "packages/design-playbook/plugin.json",
             ".claude-plugin/marketplace.json",
         ):
             path = self.root / relative
@@ -1168,6 +1256,118 @@ class ValidateGateTests(unittest.TestCase):
                 if backslash in (step.get("run") or ""):
                     offenders.append(f"{name}: {step.get('name')}")
         self.assertEqual(offenders, [], f"backslash continuations: {offenders}")
+
+
+    def test_bare_fork_agent_name_fails(self) -> None:
+        # A bare agent name silently selects the host's general-purpose child;
+        # the gate must require the plugin namespace.
+        skill = (
+            self.root / "packages" / "design-playbook" / "skills"
+            / "ui-evaluator" / "SKILL.md"
+        )
+        skill.write_text(
+            skill.read_text(encoding="utf-8").replace(
+                "agent: design-playbook:ui-evaluator", "agent: ui-evaluator"
+            ),
+            encoding="utf-8",
+        )
+
+        result = self.validate()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fork agent is namespaced", result.stdout)
+
+    def test_missing_fork_agent_definition_fails(self) -> None:
+        (self.root / "packages" / "design-playbook" / "agents"
+         / "ui-evaluator.md").unlink()
+
+        result = self.validate()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("read-only evaluator agent definition ships", result.stdout)
+        self.assertIn("fork agent definition ships", result.stdout)
+
+    def test_removed_fork_configuration_fails(self) -> None:
+        skill = (
+            self.root / "packages" / "design-playbook" / "skills"
+            / "ui-evaluator" / "SKILL.md"
+        )
+        skill.write_text(
+            skill.read_text(encoding="utf-8").replace("context: fork\n", ""),
+            encoding="utf-8",
+        )
+
+        result = self.validate()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("at least one skill declares context: fork", result.stdout)
+
+    def _add_unrelated_fork_skill(self) -> None:
+        skill = (
+            self.root / "packages" / "design-playbook" / "skills"
+            / "unrelated-fork" / "SKILL.md"
+        )
+        skill.parent.mkdir(parents=True)
+        skill.write_text(
+            "---\nname: unrelated-fork\ndescription: unrelated fork skill\n"
+            "context: fork\nagent: design-playbook:ui-evaluator\n"
+            "background: false\n---\n\nunrelated body\n",
+            encoding="utf-8",
+        )
+
+    def test_unrelated_fork_cannot_mask_a_missing_evaluator_fork(self) -> None:
+        evaluator = (
+            self.root / "packages" / "design-playbook" / "skills"
+            / "ui-evaluator" / "SKILL.md"
+        )
+        evaluator.write_text(
+            evaluator.read_text(encoding="utf-8").replace("context: fork\n", ""),
+            encoding="utf-8",
+        )
+        self._add_unrelated_fork_skill()
+
+        result = self.validate()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ui-evaluator itself declares context: fork", result.stdout)
+
+    def test_unrelated_fork_cannot_mask_a_background_evaluator(self) -> None:
+        evaluator = (
+            self.root / "packages" / "design-playbook" / "skills"
+            / "ui-evaluator" / "SKILL.md"
+        )
+        evaluator.write_text(
+            evaluator.read_text(encoding="utf-8").replace(
+                "background: false", "background: true"
+            ),
+            encoding="utf-8",
+        )
+        self._add_unrelated_fork_skill()
+
+        result = self.validate()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "ui-evaluator itself runs in the foreground (background: false)",
+            result.stdout,
+        )
+
+    def test_evaluator_agent_with_a_write_tool_fails(self) -> None:
+        agent = (
+            self.root / "packages" / "design-playbook" / "agents"
+            / "ui-evaluator.md"
+        )
+        agent.write_text(
+            agent.read_text(encoding="utf-8").replace(
+                "tools: Read, Glob, Grep", "tools: Read, Glob, Grep, Write"
+            ),
+            encoding="utf-8",
+        )
+
+        result = self.validate()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tools are read-only", result.stdout)
 
 
 class GitIgnoreBoundaryTests(unittest.TestCase):

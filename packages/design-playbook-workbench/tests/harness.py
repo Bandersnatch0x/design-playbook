@@ -8,6 +8,7 @@ would ever be a test double.
 from __future__ import annotations
 
 import json
+import locale
 import os
 import subprocess
 import sys
@@ -583,6 +584,9 @@ def revoke_folder_access(path: Path) -> "Callable[[], None] | None":
             ["whoami", "/user", "/fo", "csv", "/nh"],
             capture_output=True,
             text=True,
+            # Native Windows tools emit the ANSI code page even when Python
+            # runs in UTF-8 mode; let the OS name the decoder explicitly.
+            encoding=locale.getencoding(),
             check=True,
         ).stdout.strip()
         sid = whoami.rsplit('",', 1)[-1].strip('"')
@@ -594,6 +598,7 @@ def revoke_folder_access(path: Path) -> "Callable[[], None] | None":
                 ["icacls", str(path), "/reset"],
                 capture_output=True,
                 text=True,
+                encoding=locale.getencoding(),
                 check=True,
             )
 
@@ -601,6 +606,7 @@ def revoke_folder_access(path: Path) -> "Callable[[], None] | None":
             ["icacls", str(path), "/deny", f"*{sid}:(RD)"],
             capture_output=True,
             text=True,
+            encoding=locale.getencoding(),
             check=False,
         )
         if applied.returncode != 0:

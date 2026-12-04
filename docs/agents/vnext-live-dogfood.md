@@ -39,13 +39,13 @@ Copy this order; mark pauses when the agent stops for you.
 | 1 | Contract? | If project has `contract.json`, **bind-first** first | ack `assumed`; decide or leave `open` | bind blockers explicit; no silent decided |
 | 2 | Spec | `ux-spec` → L1–L6 | answer L1 pause if asked | L5 not one-word; L6 = user-risk Given/When/Then (soft 3–7) |
 | 3 | Plan | write `plan.md` three blocks | — | plan on disk before decision report |
-| 4 | Decision | `ui-picker` report | one answer if platform unclear | decision-report before Fill code |
+| 4 | Decision | `ui-picker` report + five record-only prechecks | one answer if platform unclear | decision-report before Fill code; risks cite brief or declaration facts |
 | 5 | preview* | only if adapter present | HITL confirm/revise | `confirm-round-*.json` with `confirmed` + `floor_pass` |
 | 6 | Mid-run status | — | `python …/run_status.py <run> --json` | stages + next match reality |
 | 7 | Fill | implement main flow + L5 paths | — | no copy from preview/reference assets |
-| 8 | Craft | `craft-guard` rows | — | enabled detectors; N/A has reason |
+| 8 | Craft | `craft-guard` rows + baseline-owned value checks | — | enabled registry predicates including advisory CRAFT-12; exemptions bind evidence; blocked and not-applicable rows have reasons |
 | 9 | observe* | only if adapter present | set `DESIGN_PLAYBOOK_RUN_ROOT` to run abs path | each capture has `schemaVersion: 1` + viewport + freeze; manifest append per capture |
-| 10 | Accept | `ui-evaluator` + verdict | Recirculate → smallest fix if blocking | point-back ledger; run artifact index shown |
+| 10 | Accept | `ui-evaluator` + verdict | Recirculate → smallest fix if blocking | six-block point-back; rule-family coverage and explicit unreviewed domains; run artifact index shown |
 | 11 | Machine seam | — | run `verify` (below) | exit 0 or known accepted warnings only |
 | 12 | Log | record actual results and artifact index | — | process checks, limitations and unrun items explicit |
 
@@ -81,6 +81,11 @@ Manifest line must embed the provider `request` (or equivalent schemaVersion + v
 
 ## Post-run verify (script: `verify --run-root …`)
 
+`verify` is an inspection tool, not an acceptance gate: preview* and observe* may be legitimately
+skipped with narration, so the script asks `validate_run.py` for the explicit `--legacy` structural
+reading. A legacy RUN OK means the run's shape holds; it does not turn a skipped audit or preview
+into a pass.
+
 Automated:
 
 - [ ] Required files: `spec.md`, `plan.md`, `decision-report.md`, `point-back.md`
@@ -112,7 +117,9 @@ Human:
 | 检查 | 必须记录的事实 |
 | --- | --- |
 | 声明 | 范围与 Criteria 是否覆盖真实风险和状态 |
-| 决策 | decision report 是否先于实现，人工确认是否有据可查 |
+| 决策 | decision report 是否先于实现，五项预检是否记录证据或理由，人工确认是否有据可查 |
+| craft | 检查强度是否沿用现有 severity/status，豁免是否绑定证据，值检查是否以项目 token 为准，CRAFT-12 是否保持 advisory |
+| 域覆盖 | 注册表家族是否逐项记录 reviewed / not reviewed / blocked，未审域和缺证据是否同时进入 Coverage 与 Limitations |
 | 实现 | 主流程及适用的空、加载、错误、无权限状态是否实际完成 |
 | 证据 | Criteria 与 Artifact 是否绑定，缺失 adapter 是否如实披露 |
 | 回流 | 阻塞 Findings 的 owner、修复与复验轨迹 |

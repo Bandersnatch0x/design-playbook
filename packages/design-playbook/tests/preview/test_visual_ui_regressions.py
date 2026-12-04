@@ -3,6 +3,7 @@ from pathlib import Path
 
 from .conftest import expand_inspector_section
 import re
+import sys
 
 import pytest
 
@@ -324,6 +325,32 @@ def test_round3_console_single_primary_compact_mobile_row(console_page):
     assert refresh_box["x"] + refresh_box["width"] <= 320
 
 
+def _wait_for_editor_idle(page) -> None:
+    """History shortcuts ignore keypresses while a request is in flight."""
+    page.wait_for_function(
+        "() => { const s = window.dpbVisualEditorState();"
+        " return s.ready && !s.stale && !s.pendingRequest; }")
+
+
+def _focus_history_action(page, index: int) -> None:
+    """Focus undo/redo only after React renders it enabled.
+
+    The bridge receipt writes ``#dpb-visual-count`` synchronously inside the
+    message handler, and the protocol store is idle by then, while React's
+    commit that enables the action buttons (and renders the new stack) lands
+    after it. Wait on the rendered state: ``focus()`` on a disabled control is
+    a silent no-op, and the next key would land on ``<body>``, where the review
+    keymap consumes it before the visual editor sees it. Asserting focus keeps
+    that failure at the seam instead of a count timeout.
+    """
+    from playwright.sync_api import expect
+
+    button = page.locator(".dpb-react-actions button").nth(index)
+    expect(button).to_be_enabled()
+    button.focus()
+    expect(button).to_be_focused()
+
+
 @pytest.fixture
 def pending_visual_edit(editor_page):
     from playwright.sync_api import expect
@@ -337,6 +364,10 @@ def pending_visual_edit(editor_page):
     expect(field).to_be_enabled()
     field.fill("rgb(9, 9, 9)")
     expect(page.locator("#dpb-visual-count")).to_have_text("1")
+    # The count renders before the receipt round trip is fully settled, and the
+    # history shortcuts ignore a keypress while a request is in flight. Wait for
+    # the editor to be idle so the first press is the one under test.
+    _wait_for_editor_idle(page)
     return page
 
 
@@ -362,10 +393,11 @@ def test_n1_native_text_undo_does_not_replay_visual_history(
     page.keyboard.press(f"{modifier}+z")
     expect(page.locator("#dpb-visual-count")).to_have_text("1")
     assert page.evaluate("window.undoPrevented") is False
-    # Chromium on Windows uses Control for native undo; Meta still must pass through.
-    if modifier == "Control":
+    # Only the platform's native undo modifier reverses the typing: Control on
+    # Windows/Linux, Meta on macOS. The other one must pass through untouched.
+    if modifier == ("Meta" if sys.platform == "darwin" else "Control"):
         assert len(field.input_value()) < len("Audit note")
-        page.keyboard.press("Control+Shift+z")
+        page.keyboard.press(f"{modifier}+Shift+z")
     expect(field).to_have_value("Audit note")
     expect(page.locator("#dpb-visual-count")).to_have_text("1")
 
@@ -376,12 +408,13 @@ def test_n1_visual_button_shortcuts_own_visual_history(pending_visual_edit, modi
 
     page = pending_visual_edit
     count = page.locator("#dpb-visual-count")
-    actions = page.locator(".dpb-react-actions button")
     for redo in (f"{modifier}+Shift+z", f"{modifier}+y"):
-        actions.first.focus()
+        _wait_for_editor_idle(page)
+        _focus_history_action(page, 0)
         page.keyboard.press(f"{modifier}+z")
         expect(count).to_have_text("0")
-        actions.nth(1).focus()
+        _wait_for_editor_idle(page)
+        _focus_history_action(page, 1)
         page.keyboard.press(redo)
         expect(count).to_have_text("1")
 

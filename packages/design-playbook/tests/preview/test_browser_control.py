@@ -43,8 +43,10 @@ if str(_TESTS_ROOT) not in sys.path:
     sys.path.insert(0, str(_TESTS_ROOT))
 from design_playbook.mcp.preview import review_session  # noqa: E402
 from design_playbook.mcp.preview import control as preview_control  # noqa: E402
-from design_playbook.mcp.preview import transaction  # noqa: E402
 from design_playbook.mcp.preview.integrity import prototype_html_digest  # noqa: E402
+from design_playbook.mcp.preview.report_ref import (  # noqa: E402
+    criteria_from_report_ref,
+)
 try:
     from playwright.sync_api import sync_playwright  # noqa: E402
 except ImportError:  # pragma: no cover - only the browser tests need it
@@ -340,7 +342,7 @@ class SpecMatrixWorkbenchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             report = _write_spec_fixture(root)
-            criteria = transaction._criteria_from_report_ref(str(report))
+            criteria = criteria_from_report_ref(str(report), preview_dir=root)
             file_url = _write_control_page(root, criteria)
 
             with sync_playwright() as pw:
@@ -414,7 +416,7 @@ class SpecMatrixWorkbenchTests(unittest.TestCase):
             root = Path(tmp)
             report = root / "report.md"
             report.write_text("# Decision report\n", encoding="utf-8")
-            criteria = transaction._criteria_from_report_ref(str(report))
+            criteria = criteria_from_report_ref(str(report), preview_dir=root)
             file_url = _write_control_page(root, criteria)
 
             with sync_playwright() as pw:
@@ -505,7 +507,7 @@ class SpecMatrixWorkbenchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             report = _write_spec_fixture(root)
-            criteria = transaction._criteria_from_report_ref(str(report))
+            criteria = criteria_from_report_ref(str(report), preview_dir=root)
             file_url = _write_control_page(root, criteria)
 
             with sync_playwright() as pw:
@@ -1374,26 +1376,18 @@ class PinAnnotationBridgeTests(unittest.TestCase):
         )
 
     def test_bridge_contains_cssPath_logic(self) -> None:
-        # The bridge duplicates cssPath (from control.py) so the iframe can
-        # compute a selector for the clicked element on its own side of the
-        # trust boundary. Assert the key branches are present.
+        # The bridge computes cssPath for the clicked element on its own side
+        # of the trust boundary. The math itself is the shared pure helper in
+        # dpbui-core.js, which the frame document inlines ahead of the bridge;
+        # here we pin the delegation and the surface-owned stop ids, while the
+        # shared core's branches are pinned by test_pin_bridge_units.py and
+        # the core's own unit tests.
         js = _bridge_inner_js()
         self.assertIn("function cssPath", js, "cssPath function missing from bridge")
-        self.assertIn("CSS.escape", js, "cssPath must escape id/class via CSS.escape")
-        # id fast path
-        self.assertRegex(
-            js, r'el\.id\b.*#"', "cssPath must short-circuit on element id"
-        )
-        # nth-of-type branch (disambiguate siblings)
-        self.assertIn(
-            ":nth-of-type(",
-            js,
-            "cssPath must include :nth-of-type for sibling disambig",
-        )
-        # tag fallback
-        self.assertIn(
-            "tagName.toLowerCase()", js, "cssPath must fall back to lowercased tagName"
-        )
+        self.assertIn("DPBUI.pure.cssPath", js,
+                      "cssPath must delegate to the shared pure helper")
+        self.assertIn("dpb-preview-bar", js,
+                      "the bridge's stop ids must stay this surface's own")
         # the click listener that fires cssPath + postMessage
         self.assertIn('"click"', js, "bridge must register a click listener")
         self.assertIn(

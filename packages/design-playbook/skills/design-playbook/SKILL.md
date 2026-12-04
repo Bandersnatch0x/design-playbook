@@ -115,8 +115,9 @@ Generate it with the module's `skeleton_pointback(spec_text)`, marked `audited: 
 python -c "import sys; sys.path.insert(0, '<plugin>'); from pathlib import Path; from design_playbook.scripts.audit_preferences import skeleton_pointback; run = Path('.scratch/<run>'); (run / 'point-back.md').write_text(skeleton_pointback((run / 'spec.md').read_text(encoding='utf-8')), encoding='utf-8')"
 ```
 
-Never edit out the `audited: false` marker or upgrade the skeleton's verdict: `validate_run --strict` / `--require-evidence` / `--require-coverage` reject skeleton runs,
+Never edit out the `audited: false` marker or upgrade the skeleton's verdict: the default `validate_run` (fail closed) and `--strict` / `--require-evidence` / `--require-coverage` reject skeleton runs,
 `run_status` projects *not audited*, and `aggregate_runs` surfaces them as unaudited (ADR-0033 D12).
+When the user legitimately skips the optional audit, deliver the skeleton with its `audited: false` marker, its one-line skip reason, and its limitation statement; checking that report's structure uses the explicit `--legacy` opt-out, and the resulting RUN OK must never be presented as an audit pass.
 Optionality is a convenience for honest users, not a forgery channel.
 
 Tier-obligation waiver: an explicit user skip of `craft-guard` authorizes the corresponding P2/P3 obligation downgrade (full-catalog evaluation,
@@ -332,7 +333,7 @@ Do not run observe against a Fill that predates the current confirmed report.
 Log the re-Fill (or acceptance) once in `preview/log.md`.
 
 **Done when:** either preview was skipped (no adapter), or a `confirm-round-*.json` with `confirmed: true` and `floor_pass: true` matches the current decision report.
-G5 applies when `validate_run.py` is given `--preview-dir` or `--decision-report`.
+G5's conditional confirmation checks apply when `validate_run.py` is given `--preview-dir` or `--decision-report`; the CLI also requires preview occurrence by default, so a run whose preview was legitimately skipped is checked with the explicit `--legacy` opt-out (structural reading only).
 Run its single gate right after the confirm record lands: `python scripts/g5_preview.py .scratch/<run>/preview/`.
 A confirmed record without `floor_pass` fails G5. Empty or garbage feedback is a silent false-pass that must not reach Fill.
 When Fill already existed, the re-Fill signal above is satisfied.
@@ -380,7 +381,7 @@ Otherwise:
 
 Invoke craft-guard.
 Apply loading tiers, motion purpose, hierarchy, CJK type.
-Craft rules live in the first-party registry (`references/rules.md`): evaluate each entry's applicability predicate (P1: touch-surface subset; P2/P3: full
+Craft rules live in the first-party registry (index `references/rules.md`, entries under `references/rules/`): evaluate each entry's applicability predicate (P1: touch-surface subset; P2/P3: full
 catalog) and write seven-column audit rows to `.scratch/<run>/craft-guard.md`.
 For native desktop, `craft-guard` owns shared UI above the render-surface seam and defers to `native-craft` below it.
 If a finding crosses the seam, split it into separate point-backs to the owning declarations.
@@ -411,6 +412,15 @@ After craft, probe MCP `tools/list` for `execute_capture_plan`.
      Optional `freeze` defaults to `{enabled: true, waitFonts: true, networkIdle: false}`, freeze is on by default in observe*.
      Missing or unknown schema versions fail closed with a recapture instruction.
      There is no dual-read for unversioned evidence.
+     Optional `design` binds the capture to the **caller's** declared token scales: `fontSizes`, `radii` (px numbers or `"16px"` strings),
+     and `colors` (hex or `rgb()` literals), each an array.
+     Omit the key to declare no binding; an explicit `null`, a scalar or object axis, an unknown axis, or an object where an axis belongs
+     fails closed at the contract boundary **before the browser starts**.
+     A partial declaration leaves the omitted axes undecidable.
+     The declaration is the caller's, not a confirmed user decision: the runtime does not search `DESIGN.md`, read a path, or fetch a URL,
+     and does not claim user confirmation.
+     Token references and relative units are not resolved at the boundary; an unreadable literal inside an array is the probe's
+     `undecidable` fact, never a silent clean axis and never a boundary error.
      The provider returns `{artifact, observed_state, result, error, written_path, request}` and never sees the criterion.
      Prefer `written_path` (absolute) when locating the file.
      If it points outside `.scratch/<run>/`, recapture with the optional `run_root` argument (absolute run root, this call only) or fix `DESIGN_PLAYBOOK_RUN_ROOT`
@@ -423,15 +433,19 @@ After craft, probe MCP `tools/list` for `execute_capture_plan`.
      Dark / 压力包 are not default seeds.
      Sidecar probe: a screenshot capture that the adapter can probe also writes `<stem>.probe.json` (`page-probe/v1`: top-level `layout` / `leaks`
      / `tapFails` / `consoleErrors` plus `layout|defects|console.measurement_status` and `measurement_error`), facts, not a judgment.
+     A bound capture also gains the `renderTokens` face (`findings` / `undecidable` / `distinctFontSizes` / `measurement_status` /
+     `measurement_error`) and echoes the `design` it ran against; the key is **absent** (not `null`) when unbound.
+     A provider that does not implement the render-token face leaves it `unmeasured` — blocked evidence, never a clean pass.
      G6 binds only `manifest.artifact` (evidence/-relative leaf, no `evidence/` prefix) to the ledger `observed` leading token (`evidence/<leaf>`).
      `probe_artifact` is not a binding key.
      When the L6 Then is a layout / leak / tap-target / console fact, the primary artifact is the probe JSON leaf.
      The originating screenshot call stays in `capture` (`type`/`url`/`state`/`actions`/`artifact_path`) and Provider
-     `request` (schemaVersion, viewport, and freeze only).
+     `request` (schemaVersion, viewport, freeze, and the optional `design` the capture was bound to; store the complete request snapshot).
      One capture may append one manifest line per criterion.
-     Evaluator must read `measurement_status` on the relevant face before interpreting arrays; `blocked`/`unmeasured` is not a clean zero-hit.
+     Evaluator must read `measurement_status` on the relevant face (including `renderTokens`) before interpreting arrays; `blocked`/`unmeasured`
+     is not a clean zero-hit, and an empty `renderTokens.findings` with a non-empty `undecidable` is not a pass.
      Session: optional `storage_state` is a run-root-relative Playwright JSON path kept outside `evidence/` and out of `run-handoff`.
-     Record that path under `capture.storage_state` (see `mcp/evidence/capture_snapshot.py`).
+     Record that path under `capture.storage_state` (see `mcp/evidence/capture_runtime.py`).
      Never copy file bytes, cookies, or tokens into manifest, logs, or diagnostics.
      Preflight checks path shape only (trim then shape; no stat).
      Capture fail-closed on missing, unreadable, non-object, or nonstandard JSON.
@@ -511,7 +525,7 @@ Full authority model (three ledgers: spec names what to prove, manifest what hap
 
 **Done when:** either observe was skipped (no provider, ledger `observed` free-text), or each runtime-proven criterion has a manifest entry
 whose artifact exists.
-G6 applies when `validate_run.py` is given `--evidence-dir`.
+G6's conditional binding checks apply when `validate_run.py` is given `--evidence-dir`; the CLI also requires at least one bound evidence row by default, so a run whose observe step was legitimately skipped is checked with the explicit `--legacy` opt-out (structural reading only).
 Run its single gate right after manifest binding: `python scripts/g6_evidence.py .scratch/<run>/point-back.md`.
 And if any capture used a mirror surface, the point-back includes the required mirror finding.
 
@@ -523,7 +537,17 @@ Record the skip in the skip list and show the run artifact index below as usual.
 `run_status` projects *not audited* for such a run.
 Never present the skeleton as an audit result.
 
-Otherwise invoke ui-evaluator.
+Otherwise invoke ui-evaluator through its fresh-context fork. This step is the parent: it resolves the target first, then delegates an explicit allowed set of absolute paths and never pastes its own conversation or verdict.
+
+Preparation: parent and child read only the target-resolution inputs and the allowed set — not review outputs, personal session history, memory, or proof/verification scripts.
+
+1. Resolve the target first: `project_target.py` precedes any project or run enumeration and any project file read. This plugin's own command and references may be read first; the experiment input and neighbouring runs or projects must not be read or scanned. Allowed set: the run root's observation artifacts; the resolved project's declared dependencies; the evaluator's bundled `references/`; the public rule registry index and its `rules/` part files. A relative reference that does not resolve uniquely inside that set stays `blocked`; the child must not search the worktree, the package, or a neighbouring run. File entries are exact paths; only a listed directory may be enumerated, and named files are read directly rather than through a parent-directory Glob.
+2. A first review excludes the review-output category — any `point-back.md`, `raw-child-final.txt`, or archived review conclusion, under any name or copy inside the run. A re-review is explicit and names only the history entries it may read (ledger rows, finding ids, closure records), never a prior verdict or coverage prose — except the formatting-only correction mode in step 4.
+3. Invoke the skill exactly once and keep that call's returned text unchanged. Save it as `.scratch/<run>/raw-child-final.txt`; run the existing report contract (six blocks, the run's sampling matrix, `g2_g4_pointback.py`) on it. If the return is incomplete or truncated, record `delivery: unavailable`, keep an existing `point-back.md` unchanged, and stop — no transcript search, no re-invocation, no second child.
+4. Only a complete return is published: the raw copy must equal `child_final.encode("utf-8")`; `point-back.md` must equal either that value or the declared slice from `## Evidence ledger` on. Trimming the raw copy, changing bytes inside the selected report, or changing its trailing newline is a writeback defect. Then run the existing machine validation and record its real result. **Formatting-only correction mode:** a complete current report plus the named machine format errors may return to the isolated evaluator as immutable source; every finding, evidence result, and the verdict stays unchanged and only the named structural fix may change. A truncated or incomplete return never enters this mode, and no report from another review may be used.
+5. Check the reported trace: the Limitations statement names the roots read. If it names a path outside the allowed set, or the host transcript shows one, record `artifact-only: unavailable` with the paths and do not present the verdict as isolated acceptance.
+6. If the host starts no fresh child context, report `isolation: unavailable` and route the review to a fresh session or a human; never run it inline and call it isolated.
+
 Issues must point back to a declaration.
 The report is the six-block `point-back.md` (ledger / findings / positive findings / coverage statement / limitations statement / verdict).
 Recirculated blockers route through the two-hop map (declaration artifact then R1-R5) and record the `invalidated:` evidence set.
@@ -540,7 +564,8 @@ Do not only leave paths buried in tool logs.
 
 Cross-run review of multiple `.scratch/<run>/` runs lives in command run-review (cross-run, not a step of this run).
 
-Machine seam (optional local check): `python scripts/validate_run.py <spec.md> <point-back.md> [--preview-dir <preview/>] [--decision-report <report>] [--evidence-dir <evidence/>] [--run-root <run>]`.
+Machine seam (optional local check): `python scripts/validate_run.py <spec.md> <point-back.md> [--preview-dir <preview/>] [--decision-report <report>] [--evidence-dir <evidence/>] [--run-root <run>] [--contract-project <project>]`.
+The CLI fails closed by default: a bare invocation requires preview, a bound evidence row, a Coverage statement, and the run-profile block from the plan it resolves for the run (`<run-root>/plan.md` with `--run-root`, otherwise the point-back's own directory; no fallback, no discovery search). It also verifies a present `design-baseline/state.json` once through the baseline owner: pass `--contract-project <project>` (the run is `--run-root`, or the explicit point-back's directory) so a ready binding is re-checked and a waived one keeps only its validated decision and source hashes; absent state adds no obligation. `--legacy` is the explicit structural check for old reports and for a legitimately skipped-audit skeleton; it does not require a missing run-profile, but a profile that is present and malformed still fails G12 in every mode. Its RUN OK is not an audit pass, so never present it as one.
 
 ### 11. Static run handoff (optional, on request)
 
@@ -576,6 +601,22 @@ And you reported `verdict` / `authority` / `confirmationSource` verbatim, includ
 When a finding has no owner or you need the observable-to-declaration routing, use the authoritative recirculate map in `ui-evaluator` (do not
 duplicate it here).
 Fix only the owning layer, then resume from the step that consumes it.
+
+A closure is evidence, not a sentence. The finding names its criteria (`criteria: L6.<n>`); a visible-state repair closes on a **named pair** — the
+failing state and the repaired state — declared on that closure's trail as `repair-evidence: criterion=L6.<n> before=<artifact> after=<artifact>`.
+Both halves resolve through `evidence/manifest.jsonl` to that criterion and one complete viewport, and a required pair declares matching SHA-256
+digests. A closure missing either half is `blocked`, so the verdict stays `Recirculate`; it is never a `Pass`.
+
+The obligation comes from the finding, not from the annotation: deleting the annotation cannot bypass complete acceptance. `a11y_tree` and
+`interaction_trace` repairs retest in their declared type without screenshots; `automated_check` and `declaration_coverage` keep the evaluator's
+judgment boundary. `--legacy` and explicit `--require-*` selections keep the structural reading and are never reported as complete acceptance.
+
+Repeat-state detection has two faces, both machine-checked. Byte-identical visual halves (`G4.repair_evidence_unchanged`) mean the pair is
+insufficient to demonstrate the declared visible change, not that the function still fails. A blocker that survives two repair rounds is the
+existing two-cycle stop (`rounds:` then `close_reason: escalated-stop`), not a second rule.
+
+One implementation: `scripts/validate_run.py` judges the association, pair, and retest over frozen artifact facts. Do not re-decide it here or in
+a second gate.
 
 ## Contracts on this pipeline
 

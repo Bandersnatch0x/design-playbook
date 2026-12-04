@@ -21,7 +21,10 @@ import sys
 import tempfile
 import threading
 import unittest
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 from .conftest import expand_inspector_section
 from collections.abc import Callable
@@ -62,6 +65,23 @@ PROTOTYPE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 
 # This module drives a real browser: the no-chromium CI job deselects it by marker.
 pytestmark = pytest.mark.browser
+
+
+def _bind_browser_safe_loopback(handler: type) -> ThreadingHTTPServer:
+    """Bind an ephemeral editor-fixture port Chromium can navigate to.
+
+    ``ThreadingHTTPServer(("127.0.0.1", 0), ...)`` can land on a port Chromium
+    refuses (``net::ERR_UNSAFE_PORT``; observed 6697 on this machine), which
+    leaves the fixture serving an origin the browser cannot open. Reuse the
+    production blocked-port list and rebind instead of serving a dead origin.
+    """
+    for _ in range(20):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        if server.server_address[1] not in review_session._BROWSER_BLOCKED_PORTS:
+            return server
+        server.server_close()
+    raise RuntimeError("no browser-safe ephemeral port for the editor fixture")
+
 
 class _PlaywrightEditAdapter:
     """Drive one review session: pick an element, edit it, then approve."""
@@ -402,9 +422,41 @@ class VisualEditNegativeTests(unittest.TestCase):
 
         control_js = (preview / "control.react.js").read_text(encoding="utf-8")
         self.assertEqual(control_js.count("dpb-visual-edits-json"), 1)
-        self.assertIn("schemaVersion: 1", control_js)
+        # The schema version is the generated contract's constant, not a
+        # private literal: a second spelling here would be a second authority.
+        self.assertIn("DPBUI.visualContract.SCHEMA_VERSION", control_js)
+        self.assertNotIn("schemaVersion: 1", control_js)
         self.assertNotIn("localStorage", control_js)
 
+
+
+class _LoopbackFixturePortTests(unittest.TestCase):
+    """The editor fixture must never serve an origin Chromium refuses."""
+
+    def test_blocked_first_port_is_released_and_rebound(self) -> None:
+        # 6697 was the observed net::ERR_UNSAFE_PORT from a real preview run.
+        blocked_port = 6697
+        self.assertIn(blocked_port, review_session._BROWSER_BLOCKED_PORTS)
+        ports = iter([blocked_port, 51000])
+        made = []
+
+        class _FakeServer:
+            def __init__(self, address) -> None:
+                self.server_address = address
+                self.closed = False
+
+            def server_close(self) -> None:
+                self.closed = True
+
+        def _fake_bind(address, handler):
+            server = _FakeServer(("127.0.0.1", next(ports)))
+            made.append(server)
+            return server
+
+        with mock.patch(f"{__name__}.ThreadingHTTPServer", _fake_bind):
+            server = _bind_browser_safe_loopback(SimpleHTTPRequestHandler)
+        self.assertEqual(server.server_address[1], 51000)
+        self.assertTrue(made[0].closed, "the blocked port must be released")
 
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
@@ -464,14 +516,11 @@ class VisualEditorRegressionTests(unittest.TestCase):
             window.testEditorRoot.render(window.testEditorElement);
             """)
         if loopback:
-            from functools import partial
-            from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-
             directory = tempfile.TemporaryDirectory()
             self.addCleanup(directory.cleanup)
             Path(directory.name, "index.html").write_text(html, encoding="utf-8")
-            server = ThreadingHTTPServer(
-                ("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=directory.name)
+            server = _bind_browser_safe_loopback(
+                partial(SimpleHTTPRequestHandler, directory=directory.name)
             )
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -576,7 +625,7 @@ class VisualEditorRegressionTests(unittest.TestCase):
         self.select("#a")
         field = self.page.locator('[data-property="background-color"] input')
         field.click()
-        self.page.keyboard.press("Control+a")
+        self.page.keyboard.press("ControlOrMeta+a")
         self.page.keyboard.type("r")
         self.page.wait_for_timeout(450)
         self.page.keyboard.type("ed")
@@ -602,7 +651,7 @@ class VisualEditorRegressionTests(unittest.TestCase):
         expand_inspector_section(self.page, "width")
         field = self.page.locator('[data-property="width"] input')
         field.click()
-        self.page.keyboard.press("Control+a")
+        self.page.keyboard.press("ControlOrMeta+a")
         self.page.keyboard.type("7")
         self.page.wait_for_timeout(450)
         self.page.keyboard.type("00")
@@ -646,7 +695,7 @@ class VisualEditorRegressionTests(unittest.TestCase):
         expand_inspector_section(self.page, "width")
         field = self.page.locator('[data-property="width"] input')
         field.click()
-        self.page.keyboard.press("Control+a")
+        self.page.keyboard.press("ControlOrMeta+a")
         self.page.keyboard.type("7")
         field.press("Enter")
         self.page.wait_for_timeout(250)
@@ -669,7 +718,7 @@ class VisualEditorRegressionTests(unittest.TestCase):
         self.select("#a")
         field = self.page.locator('[data-property="background-color"] input')
         field.click()
-        self.page.keyboard.press("Control+a")
+        self.page.keyboard.press("ControlOrMeta+a")
         self.page.keyboard.type("red")
         self.page.wait_for_timeout(450)
         before = self.edits()
@@ -780,11 +829,13 @@ class VisualEditorRegressionTests(unittest.TestCase):
         self.assertTrue(self.page.locator(".dpb-react-diagnostic").inner_text())
 
     def test_native_webmcp_registration_uses_the_same_batch(self) -> None:
-        """Chromium 148 only exposes registerTool, not getTools/executeTool.
+        """The native WebMCP surface moved between Chromium generations.
 
-        The observer calls the real native method before recording success.
-        Calling the captured execute callback tests our pipeline, NOT invocation
-        by a real browser agent or a browser-provided executeTool API.
+        Chromium 148 exposes registerTool on ``navigator.modelContext`` only;
+        Chromium 153 adds getTools/executeTool and moves the surface to
+        ``document.modelContext`` (T-117 option B). The init script probes
+        whichever surface the running browser provides, so the expectation
+        branches on the browser generation the pin ships.
         """
         self.browser.close()
         self.browser = self.pw.chromium.launch(headless=True, args=["--enable-features=WebMCP"])
@@ -792,11 +843,12 @@ class VisualEditorRegressionTests(unittest.TestCase):
         self.page = self.browser.new_page(viewport={"width": 1440, "height": 1000})
         self.page.add_init_script("""(() => {
           if (window !== top) return;
-          const context = navigator.modelContext;
+          const context = navigator.modelContext || document.modelContext;
           window.nativeSurface = {
             secure: isSecureContext,
+            surfaceLocation: navigator.modelContext ? 'navigator' : (document.modelContext ? 'document' : 'absent'),
             documentContext: typeof document.modelContext,
-            navigatorContext: typeof context,
+            navigatorContext: typeof navigator.modelContext,
             detected: typeof context?.registerTool === 'function',
             methods: context ? Object.getOwnPropertyNames(Object.getPrototypeOf(context)) : [],
             getTools: typeof context?.getTools,
@@ -817,15 +869,31 @@ class VisualEditorRegressionTests(unittest.TestCase):
         self.open_editor(loopback=True)
         surface = self.page.evaluate("window.nativeSurface")
         print("Chromium", self.browser.version, "native WebMCP surface:", json.dumps(surface, sort_keys=True))
-        self.assertEqual(surface, {
-            "secure": True, "documentContext": "undefined", "navigatorContext": "object",
-            "detected": True, "methods": ["registerTool", "constructor"], "native": True,
-            "getTools": "undefined", "executeTool": "undefined", "provideContext": "undefined",
-        }, msg=(
-            "This assertion records the native surface of the pinned browser.\n"
-            "A red here after a version bump means the surface moved, not that the product broke.\n"
-            "The product already reads both surfaces in control.react.js; update this expectation and the ticket's version table."
-        ))
+        major = int(self.browser.version.split(".")[0])
+        if major < 150:
+            self.assertEqual(surface, {
+                "secure": True, "surfaceLocation": "navigator",
+                "documentContext": "undefined", "navigatorContext": "object",
+                "detected": True, "methods": ["registerTool", "constructor"], "native": True,
+                "getTools": "undefined", "executeTool": "undefined", "provideContext": "undefined",
+            }, msg=(
+                "Chromium <150 native surface changed; the product already reads both surfaces.\n"
+                "A red here after a version bump means the surface moved, not that the product broke.\n"
+                "Update this expectation table and the ticket's version table."
+            ))
+        else:
+            self.assertEqual(surface, {
+                "secure": True, "surfaceLocation": "document",
+                "documentContext": "object", "navigatorContext": "undefined",
+                "detected": True, "methods": ["ontoolchange", "executeTool", "getTools", "registerTool", "constructor"], "native": True,
+                # Method order is the prototype's own enumeration on 153
+                # (measured 2026-10-25, Chromium 153.0.8010.12); keep it exact.
+                "getTools": "function", "executeTool": "function", "provideContext": "undefined",
+            }, msg=(
+                "Chromium >=150 native surface changed; the product already reads both surfaces.\n"
+                "A red here after a version bump means the surface moved, not that the product broke.\n"
+                "Update this expectation table and the ticket's version table."
+            ))
         expected = [
             {"name": "preview_get_selection", "inputSchema": {"type": "object", "properties": {}},
              "annotations": {"readOnlyHint": True, "consequentialHint": False}},

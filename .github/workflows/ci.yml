@@ -79,6 +79,11 @@ jobs:
       - name: Queue monitor dialog state tests
         run: node packages/design-playbook/showcase/test_queue_monitor_state.js
 
+      - name: Cordis command registration tests
+        # The command inventory is derived from commands/*.md; this is the
+        # only gate that exercises the runtime registration contract.
+        run: node packages/design-playbook/lib/test_commands.js
+
       - name: Syntax check (all tracked Python)
         # Keep syntax inventory dynamic so lower stacked PRs never reference
         # files introduced only by a later stack layer. validate.py owns Ruff
@@ -292,6 +297,95 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
+
+  full-suite-union:
+    # T-143: three test roots import their helpers as `tests.*` — this
+    # repository's tests/, the plugin's and the workbench's. A process binds
+    # that name to one directory, so collecting all of them at once from the
+    # repository root raised 40 collection errors while the per-directory jobs
+    # above stayed green: the "full matrix" was disjoint subsets. `conftest.py`
+    # merges the two package-owned suites under one `tests` package, and this
+    # job is the union it makes possible — every test file imported in one
+    # process, then every non-browser test run in that same process.
+    #
+    # Browser execution stays in the chromium steps above, which are the ones
+    # that own a browser; nothing here replaces, narrows, or skips them. The
+    # Playwright package (not the browser binaries) is installed so collection
+    # can import the workbench browser module, which imports it at module scope.
+    name: Full suite — single-process union
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pytest, Playwright package, and validator dependencies
+        run: |
+          PLAYWRIGHT_VERSION=$(python3 -c "import sys; sys.path.insert(0, 'scripts'); from _checks import PLAYWRIGHT_VERSION; print(PLAYWRIGHT_VERSION)")
+          RUFF_VERSION=$(python3 -c "import sys; sys.path.insert(0, 'scripts'); from _checks import RUFF_VERSION; print(RUFF_VERSION)")
+          python3 -m pip install --disable-pip-version-check \
+            pytest "playwright==${PLAYWRIGHT_VERSION}" \
+            pyyaml==6.0.2 "ruff==${RUFF_VERSION}"
+      - name: Collect every test in one process
+        # The union is the assertion: any collection error anywhere fails here,
+        # whether or not a per-directory job happens to collect that file.
+        run: python3 -m pytest --collect-only -q
+      - name: Run every non-browser test in one process
+        # Same split the required gates use: the wholly-browser workbench
+        # module never imports without a browser install in some jobs, and the
+        # mixed module keeps its pure class here.
+        run: |
+          python3 -m pytest \
+            -m "not browser" \
+            --ignore=packages/design-playbook-workbench/tests/test_ui_browser.py \
+            -k "not PreviewBrowserTest" \
+            -q
+
+  preview-browser-macos:
+    # ADR-0045 amendment (2026-10-25): one macOS leg over the existing
+    # browser-matrix selections. Same pytest choices the ubuntu leg runs;
+    # the locale chain is pinned so the narrow-viewport assertions resolve
+    # through ui_locale.py the same way they do in CI today. Chromium is
+    # installed by the documented ticket-06 path; if the macOS runner image
+    # needs system deps, the pw_install fallback below marks the gate red
+    # instead of silently skipping.
+    name: Preview browser matrix (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pytest
+        run: python3 -m pip install pytest
+      - name: Install Playwright + chromium (ticket 06 default path)
+        id: pw_install
+        continue-on-error: true
+        run: |
+          PLAYWRIGHT_VERSION=$(python3 -c "import sys; sys.path.insert(0, 'scripts'); from _checks import PLAYWRIGHT_VERSION; print(PLAYWRIGHT_VERSION)")
+          python3 -m pip install "playwright==${PLAYWRIGHT_VERSION}"
+          python3 -m playwright install --with-deps chromium
+      - name: Playwright missing — skip-with-reason, mark gate red
+        if: steps.pw_install.outcome != 'success'
+        run: |
+          echo "::error::Playwright/chromium install failed on macOS; browser matrix skipped-with-reason."
+          exit 1
+      - name: Preview browser matrix (zh-CN locale pinned)
+        env:
+          LANG: zh_CN.UTF-8
+        # --reruns 1: the macOS runner is slower than the ubuntu leg, and one
+        # retry of just the failed cases absorbs a genuine timing wobble. A case
+        # that fails twice still fails the leg, and the retry summary names
+        # every first-attempt failure so a persistent red stays visible.
+        # The 2026-10-25 red was NOT timing: the typing tests used Control+A,
+        # which macOS Chromium reads as move-to-line-start, so they now use
+        # ControlOrMeta and the platform-native undo modifier.
+        # pipefail keeps a pytest usage error from hiding behind tee.
+        run: |
+          set -o pipefail
+          python3 -m pip install pytest-rerunfailures
+          python3 -m pytest packages/design-playbook/tests/preview -m browser -v --reruns 1 --reruns-delay 2 2>&1 | tee /tmp/macos-matrix.log
+          echo "flake summary (failed on first attempt, retried once):"
+          grep -E "FAILED" /tmp/macos-matrix.log | grep -v "RERUN" || true
 
   powershell-quoting:
     # The ubuntu matrix runs every t002 test except the PowerShell

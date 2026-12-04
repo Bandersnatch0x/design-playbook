@@ -40,8 +40,10 @@ from design_playbook.mcp.preview.owned_browser import (  # noqa: F401
     _screen_size,
 )
 from design_playbook.mcp.preview.pin_bridge import BRIDGE_SCRIPT
+from design_playbook.mcp.preview.control import _load_shared_core
 from design_playbook.mcp.preview.visual_batch import VisualBatchError, normalize_visual_batch
 from design_playbook.mcp.preview.live_route import observe_visual_source, validate_live_route_url
+from design_playbook.mcp.listener import bind_without_dns, finish_gracefully
 from design_playbook.mcp.util import log as _log
 
 __all__ = [
@@ -408,8 +410,13 @@ def _build_parent_page(
     # attribute-escaping context (safe); it is NOT the inline-<script> context
     # where </script> would need splitting.
     live_route_url = validate_live_route_url(live_route_url) if live_route_url else ""
+    # The bridge reads DPBUI.pure, and the iframe is a unique opaque origin
+    # that cannot see the parent page's copy, so the shared core ships into
+    # the frame document ahead of the bridge — same bytes, second inline.
     frame_source = ('src="' + html.escape(live_route_url, quote=True) if live_route_url else
-                    'srcdoc="' + html.escape(prototype_html + BRIDGE_SCRIPT, quote=True))
+                    'srcdoc="' + html.escape(
+                        prototype_html + "<script>" + _load_shared_core() + "</script>"
+                        + BRIDGE_SCRIPT, quote=True))
     visual_binding = visual_binding or {
         "sourceHash": prototype_html_digest(prototype_html.encode("utf-8")),
         "routeUrl": live_route_url,
@@ -474,7 +481,7 @@ class _PreviewHTTPServer(HTTPServer):
             # stops another local process that sets SO_REUSEADDR from binding
             # the port this preview is listening on (Windows-only option).
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
+        bind_without_dns(self)
 
 
 def _bind_preview_server(handler: type) -> HTTPServer:
@@ -505,6 +512,7 @@ def collect_review(
     browser_adapter: BrowserInteraction | None = None,
     *,
     criteria: list[dict[str, str]] | None = None,
+    criteria_reason: str = "",
     live_route_url: str = "",
 ) -> dict[str, Any]:
     """Serve prototype + control form; block until user submits or aborts.
@@ -542,7 +550,13 @@ def collect_review(
             submission["visual_source_hash"] = visual_source_hash
         return submission
 
-    control = _build_control(round_n, summary.strip(), options, criteria=criteria)
+    control = _build_control(
+        round_n,
+        summary.strip(),
+        options,
+        criteria=criteria,
+        criteria_reason=criteria_reason,
+    )
     # G5 trust boundary: one-time token + first-decision-wins session. The
     # token renders as a hidden field in the PARENT control form (trusted);
     # the sandboxed prototype iframe cannot read it, so a forged
@@ -557,6 +571,10 @@ def collect_review(
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
             _log("http: " + (fmt % args))
+
+        def finish(self) -> None:
+            super().finish()
+            finish_gracefully(self.connection)
 
         def do_GET(self) -> None:  # noqa: N802
             # Stage 6 only (ADR-0034): the review page. Delivery routes

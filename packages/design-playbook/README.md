@@ -54,10 +54,10 @@ After install, skills and commands are **namespaced** by the plugin name:
 | `/design-playbook:design-baseline` | Discover/validate/draft the project `DESIGN.md` baseline |
 | `/design-playbook:reference-intake` | Reference contract skill (screenshot/URL/analogy) |
 | `/design-playbook:ux-spec` | Six-layer spec skill |
-| `/design-playbook:ui-picker` | Shell + components skill |
-| `/design-playbook:craft-guard` | Craft / anti-slop skill |
+| `/design-playbook:ui-picker` | Shell + components and record-only decision prechecks |
+| `/design-playbook:craft-guard` | Review hierarchy, feedback, motion, and template-default signals against the project baseline |
 | `/design-playbook:native-craft` | Native-feel desktop declaration skill |
-| `/design-playbook:ui-evaluator` | Point-back acceptance skill |
+| `/design-playbook:ui-evaluator` | Point-back acceptance with rule-family coverage and explicit unreviewed domains |
 | `/design-playbook:component-distill` | Cross-run component/token proposal skill and command; report-only, promotion requires a user decision |
 | `/design-playbook:design-io` | Full pipeline command |
 | `/design-playbook:ux-spec` | Spec-only command |
@@ -68,6 +68,14 @@ After install, skills and commands are **namespaced** by the plugin name:
 | `/design-playbook:doctor` | Install health diagnosis |
 
 Bare `/design-io` is **not** the installed name — always use the `design-playbook:` prefix.
+
+## Design checks
+
+[ui-picker prechecks](skills/ui-picker/SKILL.md#precheck-record-only) record brief fit, information order, action completeness, product specificity, and visual restraint before Fill. They add no gate or forced decision-tier upgrade.
+
+[craft-guard intensity](skills/craft-guard/SKILL.md#check-intensity) reuses the existing axis: S3 / fact hard checks, evidence-bound S2 exemptions where eligible, and S1 observations with S0 positive or info records. Registry status controls exemption authority. [CRAFT-12, Template-default signals](skills/design-playbook/references/rules/craft.md#craft-12--template-default-signals) stays an advisory protocol check, not a machine detector or a blocking taste rule. [Craft value checks](skills/craft-guard/references/craft.md#craft-value-checks) inspect corners, boundaries, icon weight, hover capability, and motion timing using project tokens, not universal values.
+
+[Evaluator domain coverage](skills/ui-evaluator/references/rubric.md#domain-coverage) records `reviewed`, `not reviewed`, or `blocked` per rule family. Coverage names unreviewed domains and Limitations repeats their gaps. The six-block point-back report and verdict rules are unchanged.
 
 ## Install (pi)
 
@@ -137,9 +145,13 @@ for the tier table and capability notes.
 .claude-plugin/
   plugin.json          ← plugin manifest (the marketplace catalog lives at the repo root)
 .mcp.json              ← bundled MCP servers, launched via ${CLAUDE_PLUGIN_ROOT} (ADR-0009)
+plugin.json            ← portable Agent Plugins 1.0.0 manifest (closed schema; generated)
+mcp.json               ← portable MCP config, ${PLUGIN_ROOT}-rooted stdio (generated)
 mcp/{preview,evidence}/← MCP adapter runtimes (preview_prototype / execute_capture_plan)
 skills/<name>/SKILL.md ← model-invoked skills
 commands/<name>.md     ← slash commands; see invocation tables above
+agents/ui-evaluator.md ← read-only evaluator fork (conversation isolation)
+hooks/hooks.json       ← post-edit hook (source-decidable contrast subset)
 codex/AGENTS.md        ← Codex bridge notes
 examples/              ← self-authored onboarding samples
 LICENSE · NOTICE       ← authored-only scope
@@ -202,9 +214,9 @@ python <pkg>/scripts/doctor.py --json
 
 One packaged diagnosis for interpreter, package surface, optional Playwright, and run-root configuration. Distinguishes `ok` / `degraded` / `broken` with repair actions. Those three states describe **install and runtime health** of what is present locally — they are not a public capability-maturity verdict; maturity vocabulary (`stable` / `experimental` / `blocked-by-gate` / `not-shipped`) stays with the `run-status` capability receipt, and doctor reads existing facts rather than adding a new health or capability-state authority.
 
-**Bundled MCP (v0.3+):** Preview (`mcp/preview/`) and Evidence (`mcp/evidence/`) runtimes ship inside this package and are registered by `.mcp.json` (`${CLAUDE_PLUGIN_ROOT}`). Sibling monorepo dirs remain compatibility launchers/docs. The orchestrator still **probes** MCP `tools/list` and skips `preview*` / `observe*` when tools are absent. Evidence provider writes artifacts only — never the manifest. **`DESIGN_PLAYBOOK_RUN_ROOT`:** `.mcp.json` forwards this variable via a standard `env` interpolation (`${DESIGN_PLAYBOOK_RUN_ROOT:-}`), without pinning a default. With no explicit root, artifacts resolve under the **MCP process cwd**, not necessarily the chat workspace. For a host-app run, use an absolute `.scratch/<run>/` root; per-call overrides and marker requirements are documented in [`mcp/evidence/README.md`](mcp/evidence/README.md). Capture responses include `written_path` (absolute) so mis-rooted writes are visible without a filesystem search.
+**Bundled MCP (v0.3+):** Preview (`mcp/preview/`) and Evidence (`mcp/evidence/`) runtimes ship inside this package and are registered by `.mcp.json` (`${CLAUDE_PLUGIN_ROOT}`). Sibling monorepo dirs remain compatibility launchers/docs. The orchestrator still **probes** MCP `tools/list` and skips `preview*` / `observe*` when tools are absent. Evidence provider writes artifacts only — never the manifest. **`DESIGN_PLAYBOOK_RUN_ROOT`:** `.mcp.json` forwards this variable via a standard `env` interpolation (`${DESIGN_PLAYBOOK_RUN_ROOT:-}`), without pinning a default. The portable `mcp.json` deliberately carries no `env` override — portable clients expand only `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`, so any other template would reach the server literally and shadow a valid host value; portable callers pass `run_root` explicitly or keep inheriting the host environment unchanged. With no explicit root, artifacts resolve under the **MCP process cwd**, not necessarily the chat workspace. For a host-app run, use an absolute `.scratch/<run>/` root; per-call overrides and marker requirements are documented in [`mcp/evidence/README.md`](mcp/evidence/README.md). Capture responses include `written_path` (absolute) so mis-rooted writes are visible without a filesystem search.
 
-What is **deterministically enforced** today: repository install/structure CI checks and the run-artifact shape (`scripts/validate_run.py` — L1–L6 present; every top-level L6 item ordered `Given -> When -> Then`; one non-empty four-field evidence ledger row per `L6.<n>` with allowed results; four non-empty finding fields with non-empty source; exactly one explicit `## Verdict` of `Pass` or `Recirculate`; Pass requires every evidence result to be `pass` and exactly one issue-linked `0 blocking` closure per blocking finding; exit 0/`RUN OK`, exit 1/`RUN INVALID`, exit 2/`RUN ERROR`; regression-tested by `tests/test_validate_run.py`, which also validates the showcase artifacts directly; **G5** is a *conditional* preview-confirm gate — enforced only when preview artifacts exist / `--preview-dir` is used; **G6** is a *conditional* evidence-binding gate — enforced only when a ledger `observed` references an `evidence/` artifact / `--evidence-dir` is used; opt-in **strict mode** via `--require-preview` / `--require-evidence` / `--strict`). The `observe*` step probes MCP tool `execute_capture_plan` and is skipped when absent. Everything else in the pipeline is agent-executed craft judgment, not a machine gate.
+What is **deterministically enforced** today: repository install/structure CI checks and the run-artifact shape (`scripts/validate_run.py` — L1–L6 present; every top-level L6 item ordered `Given -> When -> Then`; one non-empty four-field evidence ledger row per `L6.<n>` with allowed results; four non-empty finding fields with non-empty source; exactly one explicit `## Verdict` of `Pass` or `Recirculate`; Pass requires every evidence result to be `pass` and exactly one issue-linked `0 blocking` closure per blocking finding; exit 0/`RUN OK`, exit 1/`RUN INVALID`, exit 2/`RUN ERROR`; regression-tested by `tests/test_validate_run.py`, which also validates the showcase artifacts directly; **G5** is a *conditional* preview-confirm gate — enforced only when preview artifacts exist / `--preview-dir` is used; **G6** is a *conditional* evidence-binding gate — enforced only when a ledger `observed` references an `evidence/` artifact and an explicit evidence authority (`--run-root` / `--evidence-dir`) is supplied; the CLI **fails closed by default** (a bare invocation behaves as `--strict`, so preview/evidence/coverage are required), with `--legacy` as the explicit opt-out for old reports and `--require-preview` / `--require-evidence` / `--require-coverage` / `--strict` still accepted per gate). The `observe*` step probes MCP tool `execute_capture_plan` and is skipped when absent. Everything else in the pipeline is agent-executed craft judgment, not a machine gate.
 
 ## Codex
 

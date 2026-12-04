@@ -6,7 +6,7 @@
 
 ### *为 coding agent 提供带证据的 UI 交付闭环。*
 
-[![Version](https://img.shields.io/badge/Version-0.25.5-2DD4BF?style=flat-square&logo=semver&logoColor=black)](https://www.npmjs.com/package/design-playbook)
+[![Version](https://img.shields.io/badge/Version-0.25.9-2DD4BF?style=flat-square&logo=semver&logoColor=black)](https://www.npmjs.com/package/design-playbook)
 [![License](https://img.shields.io/badge/License-MIT-2DD4BF?style=flat-square&logo=opensourceinitiative&logoColor=black)](./packages/design-playbook/LICENSE)
 [![Plugin](https://img.shields.io/badge/Claude%20Code-Plugin-2DD4BF?style=flat-square&logo=claude&logoColor=black)](#-试一把)
 [![Skills](https://img.shields.io/badge/Skills-9-2DD4BF?style=flat-square)](#-skills-与命令)
@@ -25,7 +25,7 @@
 
 | 面 | 由谁承载 |
 | :--- | :--- |
-| **带证据的验收** | `ui-evaluator` + point-back 台账：发现必须引用绑定判据的证据，闭环轨迹是 run 产物，不是聊天摘要 |
+| **带证据的验收** | `ui-evaluator` + point-back 台账：评审器在全新只读子上下文中、按显式工件允许集评审——这是会话隔离，不是文件系统沙箱；发现必须引用绑定判据的证据，闭环轨迹是 run 产物，不是聊天摘要 |
 | **存量产品的 UI 改动** | `design-baseline` 在改动既有产品之前先发现、校验或生成项目 `DESIGN.md` |
 
 | | |
@@ -108,7 +108,7 @@ codex plugin add design-playbook@design-playbook
 
 版本权威：`packages/design-playbook/package.json` 与
 `packages/design-playbook/.claude-plugin/plugin.json` 保持版本一致；
-桥接包、根 catalog、README 徽章和生成的 Codex 快照随之同步。
+桥接包、根 catalog、README 徽章、生成的便携 `plugin.json` / `mcp.json` 清单和 Codex 快照均由它们重新生成。
 
 </details>
 
@@ -122,6 +122,7 @@ codex plugin add design-playbook@design-playbook
 | **回流（recirculate）** | blocking 发现回流到 owning 阶段直到闭环；闭环轨迹本身就是 run 产物的一部分 |
 | **不能静默跳过** | 跳过审计仍会产出 point-back 骨架，但标记 `audited: false`——strict 校验不把它当已审计结果放行 |
 | **缺失不等于不适用** | 必需证据缺失为 `blocked`；`not-applicable` 必须有未触发的适用条件与理由，不能因为取证工具不可用就判不适用 |
+| **修复证明** | 声称完成可见状态修复的闭包必须点名判据，并绑定 `before` / `after` 两次采集且 SHA-256 不同；字节变化本身不能单独证明判据通过 |
 
 [历史案例与用户旅程](./packages/design-playbook/showcase/README.md#user-journey)：三次独立任务，外加一个[完整的当前实跑](./packages/design-playbook/showcase/case-reader/index.html)（案例阅读器）——规格、真实预览确认、Fill、工艺审计、运行取证、评审、静态交付全程打包，并附[跨 run 回顾报告](./packages/design-playbook/showcase/run-review-2026-09-08.md)。SwarSight 队列案例保留了规格、设计决策与评审修复记录，早于当前计划交接和运行取证要求。
 
@@ -174,13 +175,21 @@ design-baseline? → reference-intake? → ux-spec? → plan? → (native-craft?
 | `design-baseline` | 🧭 初始化发现、校验或从已有 UI 生成项目 `DESIGN.md` 草稿 |
 | `reference-intake` | 📎 参考契约（截图/URL/类比 → Keep/Change/Do not copy） |
 | `ux-spec` | 📋 六层 spec 声明（S0-S6 成形会话：问题/假设/确认批次 + 会话工件） |
-| `ui-picker` | 🧱 骨架 + 组件语义 + 设计决策条目（记录/对比/探索三档） |
-| `craft-guard` | 🛡️ 细节工艺检查——间距、层级、动效等手作细节（反 AI 味），对照内置规则表 |
+| `ui-picker` | 🧱 骨架 + 组件语义 + 设计决策条目（记录/对比/探索三档），附只记录的决策预检 |
+| `craft-guard` | 🛡️ 按项目基线检查层级、反馈、动效与默认模板信号 |
 | `native-craft` | 🖥️ 桌面原生手感声明 |
-| `ui-evaluator` | ✅ 验收——每个发现都指回它违反的声明，blocking 发现回流重修 |
+| `ui-evaluator` | ✅ 验收包含规则家族的域覆盖与显式未审域。每个发现都指回所属声明，blocking 发现回流重修；以会话隔离的只读 fork 运行（不是文件系统沙箱），产出者对话不是输入 |
 | `component-distill` | 已有跨 run 组件/token 晋升提案，只出报告；持久晋升需用户裁决，不属于单 run 管线 |
 
 **八个命令**：`design-io`（全链路）· `ux-spec`（只出 spec）· `ui-review`（只验收）· `run-review`（跨 run 复盘）· `run-status`（阶段与恢复叙述）· `run-handoff`（为已评审 run 出静态交付包）· `doctor`（安装面健康）· `component-distill`（跨 run 提案，不自动晋升）
+
+### 设计检查
+
+- [决策预检](packages/design-playbook/skills/ui-picker/SKILL.md#precheck-record-only) 记录 brief 贴合、信息顺序、交互完成度、产品特异性和视觉克制。风险必须可见，不强制改变决策档位。
+- [检查强度](packages/design-playbook/skills/craft-guard/SKILL.md#check-intensity) 复用现有 S3 / fact 硬项、绑定证据的 S2 豁免，以及 S1 观察和 S0 正向或信息记录。规则 status 仍决定豁免权限。
+- [CRAFT-12 默认模板信号](packages/design-playbook/skills/design-playbook/references/rules/craft.md#craft-12--template-default-signals) 将渲染结果与 brief、基线和方向决策对照，保持 advisory protocol-check，不是自动风格检测器或阻塞性审美规则。
+- [craft 值检查](packages/design-playbook/skills/craft-guard/references/craft.md#craft-value-checks) 检查圆角、边界、图标字重协调、hover 能力和动效时序，以项目 token 为准，不套用通用数值表。
+- [域覆盖](packages/design-playbook/skills/ui-evaluator/references/rubric.md#domain-coverage) 为每个规则家族记录 `reviewed / not reviewed / blocked`。Coverage 和 Limitations 显式保留未审域；六块报告与 verdict 规则不变。
 
 ## 🎚️ Run 档位（P1/P2/P3）
 
@@ -193,7 +202,7 @@ design-baseline? → reference-intake? → ux-spec? → plan? → (native-craft?
 | :--- | :--- | :--- |
 | **P1** 点修 | 单一 owning 层 point-back 修复，不触碰 decided 字段 | 注册表子集求值；R4/R5（+R2 行级）路由 |
 | **P2** 标准 | 基线内功能变更（新判据、R/C 决策） | 适用谓词全求值；成形会话 + G9/G10 |
-| **P3** 全量 | decided 字段修订（supersedes）、结构性重构、E 档决策 | G1-G12 全谱 + 采样矩阵完整执行 |
+| **P3** 全量 | decided 字段修订（supersedes）、结构性重构、E 档决策 | G1-G13 全谱（G13 仅在存在参考契约时触发）+ 采样矩阵完整执行 |
 
 </details>
 
@@ -208,7 +217,7 @@ Preview / Evidence MCP 运行时已放进主插件（`packages/design-playbook/m
 | 适配器 | MCP 工具 | 启用 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `design-playbook-preview` | `preview_prototype` | `preview*` 人工确认门（G5） | 已打包；需系统 Edge/Chrome 弹窗（缺失回退默认浏览器） |
-| `design-playbook-evidence` | `execute_capture_plan` | `observe*` 运行时取证（G6）——需 Playwright + Chromium | 已打包；取证在运行时仍可选 |
+| `design-playbook-evidence` | `execute_capture_plan` | `observe*` 运行时取证（G6），含渲染态设计 token 探针——需 Playwright + Chromium | 已打包；取证在运行时仍可选 |
 
 文档：[preview](./packages/design-playbook-preview/#install--mcp-config) · [evidence](./packages/design-playbook-evidence/#install--mcp-config)
 
@@ -225,7 +234,7 @@ npx design-playbook init <agent>
 | **Tier 2**（生成） | Cursor、Gemini CLI、OpenCode、Windsurf、GitHub Copilot、Zed | skills 以各平台 rules 格式输出 + 项目级 MCP 配置；commands 降级为提示文档 |
 | **Tier 3**（兜底） | Kiro、Amp、Jules、Qwen Code 等共 22 个——`npx design-playbook --list` | 含 orchestrator 合约 + MCP 安装指南的 `AGENTS.md` |
 
-Claude Code 为原生平台。Tier 2/3 为生成适配器，已诚实说明降级内容。当前库存见[适配器矩阵](./packages/design-playbook/scripts/adapter_matrix.py)，分层语义见 [ADR-0042](./docs/adr/0042-multi-platform-adapter-generator.md)。
+Claude Code 为原生平台。Tier 2/3 为生成适配器，已诚实说明降级内容。Tier 1–2 宿主还会把整套 skills 落到项目级 `.agents/skills/`（含 references）；Claude 保持自身布局——插件直接读包内 `skills/`，不生成落点副本；Tier 3 兜底层只发 `AGENTS.md`，任何一层拿到的安装面都不超过该行声明的能力类。当前库存见[适配器矩阵](./packages/design-playbook/scripts/adapter_matrix.py)，分层语义见 [ADR-0042](./docs/adr/0042-multi-platform-adapter-generator.md)。
 
 ## 🔗 与生态组合
 
@@ -244,7 +253,7 @@ Claude Code 为原生平台。Tier 2/3 为生成适配器，已诚实说明降�
 - **Run Console**——已交付、状态 **experimental（实验性）**：本地单 run 控制台，把已有 run 产物投影成运营者可直接读的意图、来源判定、阻塞来源与下一 owner（含派生 Repair Packet，以及 `run-status` 发出的显式 `open-console` 延续动作）。保持**本地、受试用门禁约束**（尚未获得外部授权）、不是云端 Workspace、永远不会成为第二运行态权威。
 - **MCP 打包配置**：marketplace 路径包含包内 MCP 运行时配置；registry 发布包可能未包含根 MCP 配置，需要宿主显式注册。
 - **Windows 上的 Console loopback**：本地 Console 使用 loopback 传输；历史 dogfood 曾遇到传输中断，不能把本地 loopback 当作固定平台保证。
-- **证明 vs 形态**——`scripts/validate_run.py` 机检的是 run 产物的*形态*与闭环轨迹；不宣称每个未来 run 自动就是高质量 UI。历史结论仅适用于各自记录的案例，不代表当前完整链路通过，也不是统计保证。
+- **证明 vs 形态**——`scripts/validate_run.py` 默认执行**完整验收**：preview、证据、Coverage、合法 run-profile、存在 baseline 时的 baseline 校验与修复证明缺一即失败，不因缺失而跳过；`--legacy` 才是显式的纯结构检查，显式 `--require-*` 选择也只保留它点名的范围。两者都不宣称每个未来 run 自动就是高质量 UI。历史结论仅适用于各自记录的案例，不代表当前完整链路通过，也不是统计保证。
 
 ## 📄 许可
 

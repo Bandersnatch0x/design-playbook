@@ -70,11 +70,18 @@ def request_task(
     verb: str | None = None,
     payload: dict | None = None,
     operation_id: str | None = None,
+    fields: str | None = None,
     opener=urllib.request.urlopen,
 ) -> dict:
     """Read or report one task using only its protected claim credential."""
     if verb not in (None, "claim", "heartbeat", "result", "fail"):
         raise ClaimError("unsupported agent task verb")
+    if fields not in (None, "counter"):
+        # The counter view is concurrency metadata (T-127); it is the only
+        # partial read this client may ask for.
+        raise ClaimError("unsupported request view")
+    if fields is not None and verb is not None:
+        raise ClaimError("a report carries no request view")
     root = Path(data_dir) if data_dir is not None else _workbench_data_dir()
     record = read_claim_record(root, request_id)
     if record["requestId"] != request_id:
@@ -85,35 +92,61 @@ def request_task(
         raise ClaimError(str(error)) from None
     authority = session_record["authority"]
     project_url = f"{authority}/api/v1/projects/{record['projectId']}"
+    headers = {
+        "Content-Type": "application/json",
+        CAPABILITY_HEADER: record["token"],
+    }
     data = None
     if verb is not None:
+        # Every work write compares the request counter (T-127): read the
+        # current one with the same credential, then send it. The counter is
+        # concurrency metadata, so this read does not require the
+        # `read-context` grant the agent needs for the context payload.
+        current = _request_json(
+            opener,
+            urllib.request.Request(
+                f"{project_url}/requests/{request_id}?fields=counter",
+                method="GET",
+                headers=headers,
+            ),
+            what="request counter read",
+        )
+        try:
+            expected = int(current["request"]["counter"])
+        except (KeyError, TypeError, ValueError):
+            raise ClaimError("the request read carried no counter") from None
         fields = payload or {}
         body = {
             **fields,
             "operation": {
                 "operationId": operation_id or f"{verb}-{uuid.uuid4()}",
                 "payload": {"action": verb, "requestId": request_id, **fields},
+                "expectedCounter": expected,
             },
         }
         data = json.dumps(body).encode("utf-8")
         url = f"{project_url}/actions/requests/{request_id}/{verb}"
     else:
         url = f"{project_url}/requests/{request_id}"
+        if fields is not None:
+            url = f"{url}?fields={fields}"
     request = urllib.request.Request(
         url,
         data=data,
         method="POST" if verb else "GET",
-        headers={
-            "Content-Type": "application/json",
-            CAPABILITY_HEADER: record["token"],
-        },
+        headers=headers,
     )
+    return _request_json(opener, request, what=verb or "request read")
+
+
+def _request_json(opener, request: urllib.request.Request, *, what: str) -> dict:
+    """One request through the injected opener, with a typed refusal."""
     try:
         with opener(request, timeout=CLAIM_TIMEOUT_SECONDS) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace")
-        raise ClaimError(f"the service refused the {verb or 'request read'}: {detail}") from None
+        raise ClaimError(f"the service refused the {what}: {detail}") from None
     except (urllib.error.URLError, OSError) as error:
         raise ClaimError(f"the workbench service is not reachable: {error}") from None
 

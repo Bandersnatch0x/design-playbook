@@ -18,6 +18,10 @@ from design_playbook.mcp.preview.i18n import (
     SKIP_LABELS,
     t,
 )
+from design_playbook.mcp.preview.visual_batch import (
+    SCHEMA_VERSION,
+    STATUS_PENDING,
+)
 
 HERE = Path(__file__).resolve().parent
 
@@ -65,11 +69,22 @@ def _normalise_criteria(criteria: list[dict[str, Any]] | None) -> list[dict[str,
     return items
 
 
-def _render_criteria_cards(criteria: list[dict[str, str]]) -> str:
+#: Why the criteria list is empty, as the message key the shell shows.
+_CRITERIA_REASON_KEYS = {
+    "report-unresolved": "criteria_unavailable_report",
+    "spec-missing": "criteria_unavailable_spec",
+    "spec-invalid": "criteria_unavailable_invalid",
+}
+
+
+def _render_criteria_cards(
+    criteria: list[dict[str, str]], reason: str = ""
+) -> str:
     if not criteria:
+        key = _CRITERIA_REASON_KEYS.get(reason, "criteria_empty")
         return (
-            '<p class="dpb-spec-empty i18n" data-i18n="criteria_empty">'
-            f'{html_lib.escape(t("criteria_empty"))}</p>'
+            f'<p class="dpb-spec-empty i18n" data-i18n="{key}">'
+            f'{html_lib.escape(t(key))}</p>'
         )
 
     cards: list[str] = []
@@ -155,6 +170,17 @@ def _load_shared_core() -> str:
 
 
 @lru_cache(maxsize=1)
+def _load_visual_contract() -> str:
+    """Load the generated wire-constant namespace inlined ahead of its readers."""
+    try:
+        return (HERE / "visual_contract.js").read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(
+            f"Failed to load the generated visual contract from {HERE}"
+        ) from exc
+
+
+@lru_cache(maxsize=1)
 def _load_edit_ledger() -> str:
     """Load the edit-ledger module inlined ahead of the React editor."""
     try:
@@ -175,6 +201,7 @@ def _build_control(
     summary: str,
     options: list[str],
     criteria: list[dict[str, Any]] | None = None,
+    criteria_reason: str = "",
 ) -> str:
     """Build the injected confirm control-bar HTML (ADR-0008 floor-aware).
 
@@ -195,7 +222,11 @@ def _build_control(
         quote=True,
     )
     visual_edits_hidden = html_lib.escape(
-        json.dumps({"schemaVersion": 1, "status": "pending", "edits": []}),
+        json.dumps({
+            "schemaVersion": SCHEMA_VERSION,
+            "status": STATUS_PENDING,
+            "edits": [],
+        }),
         quote=True,
     )
     criteria_count = len(criteria_items)
@@ -287,6 +318,7 @@ def _build_control(
     html_tpl, css_tpl, js_tpl, _review_tpl = _load_resources()
     react_js, react_dom_js, react_editor_js = _load_react_resources()
     shared_core = _load_shared_core()
+    visual_contract = _load_visual_contract()
     edit_ledger = _load_edit_ledger()
     js_formatted = js_tpl
     localized_copy = {f"t_{key}": html_lib.escape(t(key), quote=True) for key in _STRINGS[ZH]}
@@ -296,7 +328,7 @@ def _build_control(
         round_n=round_n,
         **localized_copy,
         summary_safe=summary_safe,
-        criteria_html=_render_criteria_cards(criteria_items),
+        criteria_html=_render_criteria_cards(criteria_items, criteria_reason),
         criteria_hidden=criteria_hidden,
         visual_edits_hidden=visual_edits_hidden,
         criteria_count_label=criteria_count_label,
@@ -325,8 +357,10 @@ def _build_control(
         f"<script>window.DPB_SKIP_LABELS = {skip_labels_json};</script>\n"
         f"<script>window.DPB_DRAFT_KEY = {json.dumps(draft_key)};</script>\n"
         # The canonical stores ride in their own block, byte-for-byte, so the
-        # shell below reads through them instead of copying them.
+        # shell below reads through them instead of copying them. The generated
+        # wire constants ride ahead of every reader for the same reason.
         f"<script>\n{shared_core}</script>\n"
+        f"<script>\n{visual_contract}</script>\n"
         f"<script>\n{js_formatted}\n</script>\n"
         # The ledger module must be defined before the editor starts its
         # component: the component reads `window.DPBEdit` while it is defined.

@@ -13,12 +13,17 @@ Tests:
   7. Frontmatter header placement (issue #115) — matrix-driven: every rendered
      artifact that opens with frontmatter has ``---`` as its literal first line
      and the generated-by comment as the first line after the block.
+  8. Lifecycle status (T-149 / S7) — status/successor validation, and a dead
+     row emitting nothing (with the counter-example).
+  9. agent_plugins bundle (T-149 / S4) — the portable plugin.json + mcp.json
+     layout, with its declared surface list pinned to the matrix render.
 """
 from __future__ import annotations
 
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -48,6 +53,39 @@ def _load_module(path: Path, name: str):
 
 matrix_mod = _load_module(PKG / "scripts" / "adapter_matrix.py", "dpb_adapter_matrix")
 gen_mod = _load_module(GENERATOR, "dpb_generate_adapter")
+
+# Rows the generator emits an adapter for: not native (host consumes the
+# package directly) and not dead (no product left to run it).  Every
+# matrix-driven sweep below uses this, so a newly dead row drops out of all of
+# them at once instead of failing one loop at a time.
+GENERATING_AGENTS = [
+    row.agent for row in matrix_mod.MATRIX if not row.native and row.generates
+]
+
+# Every non-native row also carries the portable skills landing (T-151 / I12):
+# the package's whole skills tree, references included.  Counted off disk so
+# adding a skill does not require touching every per-renderer total.
+LANDED_FILES = len([
+    p for p in (PKG / "skills").rglob("*")
+    if p.is_file() and "__pycache__" not in p.parts
+])
+LANDED_SKILLS = len(list((PKG / "skills").glob("*/SKILL.md")))
+
+# Rows that declare a skills landing — every generating row except the Tier-3
+# floor, which the matrix declares as AGENTS.md-only (T-151 / I12).
+LANDING_AGENTS = [row.agent for row in matrix_mod.MATRIX if row.skills_landing]
+
+_LANDING_PREFIX = matrix_mod.AGENTS_SKILLS_DIR + "/"
+
+
+def _is_verbatim_landing(rel: str) -> bool:
+    """True for a landed copy the generator does not author.
+
+    A skill's own ``references/*`` travel unmodified so its relative pointers
+    still resolve; they are not artifacts we stamp, so the generated-by
+    header rule does not apply to them.
+    """
+    return rel.startswith(_LANDING_PREFIX) and not rel.endswith("/SKILL.md")
 
 
 class MatrixSchemaTests(unittest.TestCase):
@@ -104,9 +142,89 @@ class MatrixSchemaTests(unittest.TestCase):
         self.assertEqual(tier2, spec_tier2)
 
     def test_validate_matrix_catches_duplicates(self) -> None:
-        dup_row = matrix_mod.AgentRow(agent="codex", tier=1)
+        dup_row = matrix_mod.AgentRow(agent="codex", tier=1, renderer="codex")
         errors = matrix_mod.validate_matrix(matrix_mod.MATRIX + (dup_row,))
         self.assertTrue(any("duplicate" in e for e in errors), errors)
+
+    def test_a_tier2_row_cannot_be_built_without_a_renderer(self) -> None:
+        """Declaring a tier without its output surface is the drift removed.
+
+        A row that says "Tier 2" but names no renderer used to render the
+        AGENTS.md floor silently; now it cannot be constructed.
+        """
+        with self.assertRaises(ValueError):
+            matrix_mod.AgentRow(agent="silently-tier-3", tier=2)
+
+    def test_a_tier3_row_cannot_name_a_dedicated_renderer(self) -> None:
+        with self.assertRaises(ValueError):
+            matrix_mod.AgentRow(agent="over-declared", tier=3, renderer="codex")
+
+
+class MatrixLifecycleTests(unittest.TestCase):
+    """AgentRow.status / successor — the lifecycle dimension (T-149 / S7)."""
+
+    def test_default_status_is_active(self) -> None:
+        row = matrix_mod.AgentRow(agent="brand-new", tier=3)
+        self.assertEqual(row.status, "active")
+        self.assertIsNone(row.successor)
+        self.assertTrue(row.generates)
+
+    def test_illegal_status_value_is_rejected(self) -> None:
+        # The whole point of the field: a typo like "dea" must not read as
+        # "some other lifecycle" and silently keep generating.
+        with self.assertRaises(ValueError) as ctx:
+            matrix_mod.AgentRow(agent="typo", tier=3, status="dea")
+        self.assertIn("status must be one of", str(ctx.exception))
+
+    def test_rebranded_row_must_name_its_successor(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            matrix_mod.AgentRow(agent="rebranded-without-target", tier=3,
+                                status="rebranded")
+        self.assertIn("successor", str(ctx.exception))
+
+    def test_active_row_cannot_carry_a_successor(self) -> None:
+        with self.assertRaises(ValueError):
+            matrix_mod.AgentRow(agent="active-with-successor", tier=3,
+                                status="active", successor="elsewhere")
+
+    def test_dead_row_does_not_generate(self) -> None:
+        row = matrix_mod.AgentRow(agent="gone", tier=3, status="dead")
+        self.assertFalse(row.generates)
+
+    def test_deprecated_and_rebranded_rows_still_generate(self) -> None:
+        # Only ``dead`` stops output: a deprecated surface and a renamed one
+        # both still exist under the name this row carries.
+        deprecated = matrix_mod.AgentRow(agent="old", tier=3, status="deprecated")
+        rebranded = matrix_mod.AgentRow(agent="renamed", tier=3,
+                                        status="rebranded", successor="new")
+        self.assertTrue(deprecated.generates)
+        self.assertTrue(rebranded.generates)
+
+    def test_known_dead_row_is_roo_code(self) -> None:
+        # Roo Code shut down (2026-05, S7 evidence): the row stays (breadth is
+        # frozen) but it is marked, so no adapter is generated for a host that
+        # is gone.
+        row = matrix_mod.get_agent("roo-code")
+        self.assertIsNotNone(row)
+        self.assertEqual(row.status, "dead")
+        self.assertFalse(row.generates)
+
+    def test_known_rebranded_row_is_windsurf(self) -> None:
+        # Windsurf was folded into Devin Local (2026-09, S7 evidence).
+        row = matrix_mod.get_agent("windsurf")
+        self.assertIsNotNone(row)
+        self.assertEqual(row.status, "rebranded")
+        self.assertEqual(row.successor, "devin")
+        self.assertTrue(row.generates)
+
+    def test_every_non_active_row_is_explained(self) -> None:
+        # A lifecycle mark without a successor or a stated reason is how a
+        # matrix rots: every non-active row must at least be a known status,
+        # and a rebranded one must point somewhere.
+        for row in matrix_mod.MATRIX:
+            self.assertIn(row.status, matrix_mod.STATUSES, row.agent)
+            if row.status == "rebranded":
+                self.assertTrue(row.successor, f"{row.agent}: needs a successor")
 
 
 def _sha256_lf(data: bytes) -> str:
@@ -476,8 +594,10 @@ class CursorRendererTests(unittest.TestCase):
 
     def test_total_file_count(self) -> None:
         paths = [e["path"] for e in self.manifest["files"]]
-        # 9 skills + 1 commands + 1 mcp note + 1 mcp.json = 12
-        self.assertEqual(len(paths), 12)
+        # 9 skills + 1 commands + 1 mcp note + 1 mcp.json = 12, plus the
+        # skills landing (.agents/skills/SKILL.md × 9) every non-native row
+        # now carries (T-151 / I12).
+        self.assertEqual(len(paths), 12 + LANDED_FILES)
 
 
 class WindsurfRendererTests(unittest.TestCase):
@@ -517,8 +637,8 @@ class WindsurfRendererTests(unittest.TestCase):
         self.assertIn("design-playbook-preview", text)
 
     def test_total_file_count(self) -> None:
-        # 9 rules + 8 workflows + 1 mcp guide = 18
-        self.assertEqual(len(self.manifest["files"]), 18)
+        # 9 rules + 8 workflows + 1 mcp guide = 18, plus the skills landing.
+        self.assertEqual(len(self.manifest["files"]), 18 + LANDED_FILES)
 
 
 class GeminiCLIRendererTests(unittest.TestCase):
@@ -713,19 +833,20 @@ class FrontmatterHeaderPlacementTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.rendered: list[tuple[str, str, str]] = []  # (agent, rel_path, text)
-        for row in matrix_mod.MATRIX:
-            if row.native:
-                continue
+        for agent in GENERATING_AGENTS:
             with tempfile.TemporaryDirectory() as tmp:
                 out = Path(tmp)
-                manifest = gen_mod.render(row.agent, out_dir=out, dry_run=False)
+                manifest = gen_mod.render(agent, out_dir=out, dry_run=False)
                 for entry in manifest["files"]:
                     text = (out / entry["path"]).read_text(encoding="utf-8")
-                    cls.rendered.append((row.agent, entry["path"], text))
+                    cls.rendered.append((agent, entry["path"], text))
 
     def test_frontmatter_artifacts_open_with_fence_then_generated_by(self) -> None:
         fm_artifacts = 0
+        landed = 0
         for agent, rel, text in self.rendered:
+            if _is_verbatim_landing(rel):
+                continue  # copied, not authored: no stamp of ours belongs here
             lines = text.split("\n")
             # Regression guard — the exact #115 bug shape: generated-by comment
             # on line 1 with the frontmatter opener demoted to line 2.
@@ -736,6 +857,8 @@ class FrontmatterHeaderPlacementTests(unittest.TestCase):
             if lines[0] != "---":
                 continue  # plain artifact (markdown guide, JSON, TOML, marker block)
             fm_artifacts += 1
+            if rel.startswith(_LANDING_PREFIX):
+                landed += 1
             try:
                 close = lines.index("---", 1)
             except ValueError:
@@ -746,10 +869,16 @@ class FrontmatterHeaderPlacementTests(unittest.TestCase):
                 lines[close + 1], self._GENERATED_BY_LINE,
                 f"{agent}:{rel}: generated-by comment must be the first line after "
                 f"the frontmatter block, got {lines[close + 1]!r}")
-        # 11 cursor .mdc (9 skills + commands + mcp note) + 9 copilot .instructions.md
-        self.assertEqual(fm_artifacts, 20,
-                         f"expected 20 frontmatter-bearing artifacts across the matrix, "
-                         f"got {fm_artifacts}")
+        # 11 cursor .mdc (9 skills + commands + mcp note) + 9 copilot
+        # .instructions.md — the artifacts this generator authors.
+        self.assertEqual(fm_artifacts - landed, 20,
+                         f"expected 20 authored frontmatter-bearing artifacts across "
+                         f"the matrix, got {fm_artifacts - landed}")
+        # ...and the landed SKILL.md copies follow the same rule, one per
+        # skill per landing row.
+        self.assertEqual(landed, LANDED_SKILLS * len(LANDING_AGENTS),
+                         f"expected {LANDED_SKILLS * len(LANDING_AGENTS)} landed "
+                         f"SKILL.md copies, got {landed}")
 
 
 class Tier3RendererTests(unittest.TestCase):
@@ -794,6 +923,8 @@ class Tier3RendererTests(unittest.TestCase):
         self.assertIn("<!-- design-playbook:begin -->", text)
 
     def test_total_file_count(self) -> None:
+        # AGENTS.md only: the Tier-3 capability class is the floor, so this
+        # tier gets no skills landing (T-151 / I12).
         self.assertEqual(len(self.manifest["files"]), 1)
         self.assertEqual(self.manifest["files"][0]["path"], "AGENTS.md")
 
@@ -805,29 +936,63 @@ class Tier3RendererTests(unittest.TestCase):
                 self.assertEqual(m["files"][0]["path"], "AGENTS.md")
 
     def test_all_22_tier3_agents_have_renderers(self) -> None:
-        tier3 = [row.agent for row in matrix_mod.MATRIX if row.tier == 3]
+        tier3 = [row for row in matrix_mod.MATRIX if row.tier == 3]
         self.assertEqual(len(tier3), 22)
-        for agent in tier3:
+        for row in tier3:
+            if not row.generates:
+                continue  # dead rows emit nothing (see RendererDispatchTests)
             with tempfile.TemporaryDirectory() as tmp:
-                m = gen_mod.render(agent, out_dir=Path(tmp), dry_run=True)
-                self.assertEqual(m["agent"], agent)
+                m = gen_mod.render(row.agent, out_dir=Path(tmp), dry_run=True)
+                self.assertEqual(m["agent"], row.agent)
 
 
 class RendererDispatchTests(unittest.TestCase):
     """Dispatch keys off the matrix row (issue #111): dedicated renderer or
     AGENTS.md floor fallback for every non-native row; native rows emit nothing."""
 
-    def test_every_non_native_row_renders_without_not_implemented(self) -> None:
-        for row in matrix_mod.MATRIX:
-            if row.native:
-                continue
+    def test_every_generating_row_renders_without_not_implemented(self) -> None:
+        for agent in GENERATING_AGENTS:
             with tempfile.TemporaryDirectory() as tmp:
                 try:
-                    m = gen_mod.render(row.agent, out_dir=Path(tmp), dry_run=True)
+                    m = gen_mod.render(agent, out_dir=Path(tmp), dry_run=True)
                 except NotImplementedError as exc:
-                    self.fail(f"{row.agent}: non-native row must never hit NotImplementedError: {exc}")
-                self.assertEqual(m["agent"], row.agent)
-                self.assertGreater(len(m["files"]), 0, f"{row.agent}: expected at least one artifact")
+                    self.fail(f"{agent}: a generating row must never hit NotImplementedError: {exc}")
+                self.assertEqual(m["agent"], agent)
+                self.assertGreater(len(m["files"]), 0, f"{agent}: expected at least one artifact")
+
+    def test_dead_row_emits_nothing_and_says_why(self) -> None:
+        # Counter-example to the sweep above: a dead row is refused, loudly,
+        # and writes no file.
+        dead = [row for row in matrix_mod.MATRIX if not row.generates]
+        self.assertTrue(dead, "matrix must carry at least one dead row to pin this")
+        for row in dead:
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(NotImplementedError) as ctx:
+                    gen_mod.render(row.agent, out_dir=Path(tmp), dry_run=False)
+                self.assertIn(row.status, str(ctx.exception))
+                self.assertIn(row.agent, str(ctx.exception))
+                self.assertEqual(list(Path(tmp).rglob("*")), [],
+                                 f"{row.agent}: dead row must not write files")
+
+    def test_dead_row_renderer_resolution_is_none(self) -> None:
+        row = matrix_mod.AgentRow(agent="hypothetical-dead", tier=3, status="dead")
+        self.assertIsNone(gen_mod._renderer_for(row))
+
+    def test_dead_row_not_advertised_as_renderer_ready(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(GENERATOR), "--list"],
+            capture_output=True, text=True, encoding="utf-8",
+            cwd=PKG, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for row in matrix_mod.MATRIX:
+            if row.generates:
+                continue
+            line = next((ln for ln in result.stdout.splitlines() if row.agent in ln), "")
+            self.assertTrue(line, f"{row.agent} missing from --list")
+            self.assertIn(f"[{row.status}]", line)
+            self.assertNotIn("renderer ready", line,
+                             f"{row.agent} is dead and must not be offered")
 
     def test_native_row_emits_nothing(self) -> None:
         native_rows = [row for row in matrix_mod.MATRIX if row.native]
@@ -851,10 +1016,16 @@ class RendererDispatchTests(unittest.TestCase):
         row = matrix_mod.AgentRow(agent="brand-new-agent-not-in-generator", tier=3)
         self.assertIs(gen_mod._renderer_for(row), gen_mod._agents_md_floor_files)
 
-    def test_specialized_renderer_keys_are_matrix_agents(self) -> None:
-        matrix_agents = {row.agent for row in matrix_mod.MATRIX}
-        stale = set(gen_mod._SPECIALIZED_RENDERERS) - matrix_agents
-        self.assertEqual(stale, set(), f"specialized renderers for agents not in the matrix: {stale}")
+    def test_every_named_renderer_is_bound_and_used(self) -> None:
+        named = {row.renderer for row in matrix_mod.MATRIX if row.renderer}
+        # Every name a row uses has an implementation...
+        self.assertEqual(
+            named - set(gen_mod._SPECIALIZED_RENDERERS), set(),
+            "matrix rows name renderers the generator does not implement")
+        # ...and every implementation belongs to a row that names it.
+        self.assertEqual(
+            set(gen_mod._SPECIALIZED_RENDERERS) - named, set(),
+            "generator carries renderers no matrix row names")
 
     def test_no_duplicated_tier_membership_list_in_generator(self) -> None:
         # Regression pin: tier membership lives in adapter_matrix.py only.
@@ -888,7 +1059,9 @@ class Tier2ListTests(unittest.TestCase):
 
     def test_all_tier3_agents_shown_as_ready(self) -> None:
         out = self._list_output()
-        tier3_agents = [row.agent for row in matrix_mod.MATRIX if row.tier == 3]
+        tier3_agents = [
+            row.agent for row in matrix_mod.MATRIX if row.tier == 3 and row.generates
+        ]
         for agent in tier3_agents:
             line = next((ln for ln in out.splitlines() if agent in ln), "")
             self.assertIn("renderer ready", line, f"{agent} not shown as renderer ready")
@@ -1018,6 +1191,484 @@ class ZedRendererTests(unittest.TestCase):
             first = (Path(tmp) / ".rules").read_text(encoding="utf-8")
             gen_mod.render("zed", out_dir=Path(tmp), dry_run=False)
             self.assertEqual((Path(tmp) / ".rules").read_text(encoding="utf-8"), first)
+
+
+class AgentPluginsBundleTests(unittest.TestCase):
+    """agent_plugins bundle (T-149 / S4, T-156): one portable plugin layout —
+    ``plugin.json`` + ``mcp.json`` — rendered from the capability matrix, not
+    a second hand-written manifest per host.
+
+    The layout is closed: ``plugin.json`` carries only the portable metadata
+    fields, ``mcp.json`` only ``$schema`` + ``mcpServers``, and the components
+    live at fixed sibling paths (``skills/``, ``mcp/*/server.py``).  A target
+    without those siblings cannot be an installable plugin, so it is refused
+    instead of producing a manifest that points at nothing.
+    """
+
+    NS = "io.github.bandersnatch0x.design-playbook"
+    PLUGIN_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+    MCP_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
+    ALLOWED_MANIFEST_KEYS = {
+        "$schema", "name", "version", "description", "author", "homepage",
+        "repository", "license", "keywords", "extensions",
+    }
+    ALLOWED_STDIO_KEYS = {"type", "command", "args", "env", "cwd"}
+
+    @staticmethod
+    def _complete_root(root: Path) -> None:
+        """The sibling paths the portable layout references, as stubs."""
+        for rel in ("skills/.keep", "mcp/preview/server.py", "mcp/evidence/server.py"):
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("", encoding="utf-8")
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self._complete_root(self.tmp)
+        self.manifest = gen_mod.render("agent-plugins", out_dir=self.tmp, dry_run=False)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _plugin_json(self) -> dict:
+        return json.loads((self.tmp / "plugin.json").read_text(encoding="utf-8"))
+
+    def _mcp_json(self) -> dict:
+        return json.loads((self.tmp / "mcp.json").read_text(encoding="utf-8"))
+
+    def _declared_agents(self) -> list[dict]:
+        return self._plugin_json()["extensions"][self.NS]["agents"]
+
+    def test_emits_the_two_layout_files(self) -> None:
+        self.assertEqual(
+            [f["path"] for f in self.manifest["files"]], ["plugin.json", "mcp.json"]
+        )
+
+    def test_plugin_json_mirrors_the_canonical_manifest(self) -> None:
+        with (PKG / ".claude-plugin" / "plugin.json").open(encoding="utf-8") as f:
+            canonical = json.load(f)
+        data = self._plugin_json()
+        self.assertEqual(data["name"], canonical["name"])
+        self.assertEqual(data["version"], canonical["version"])
+        self.assertEqual(data["description"], canonical["description"])
+        self.assertEqual(data["license"], canonical["license"])
+
+    def test_plugin_json_is_a_closed_portable_manifest(self) -> None:
+        # The portable manifest schema is closed: components are discovered at
+        # fixed sibling paths, never declared as top-level fields.
+        data = self._plugin_json()
+        self.assertLessEqual(set(data), self.ALLOWED_MANIFEST_KEYS)
+        self.assertEqual(data["$schema"], self.PLUGIN_SCHEMA)
+        self.assertEqual(set(data) & {"skills", "mcpServers", "agents"}, set())
+
+    def test_mcp_json_is_a_closed_portable_config(self) -> None:
+        data = self._mcp_json()
+        self.assertEqual(set(data), {"$schema", "mcpServers"})
+        self.assertEqual(data["$schema"], self.MCP_SCHEMA)
+        self.assertEqual(
+            set(data["mcpServers"]),
+            {"design-playbook-preview", "design-playbook-evidence"},
+        )
+        for srv in data["mcpServers"].values():
+            self.assertLessEqual(set(srv), self.ALLOWED_STDIO_KEYS)
+            self.assertEqual(srv["type"], "stdio")
+            self.assertEqual(srv["command"], "python")
+            # Omitted cwd means "plugin root" in the portable format; an
+            # explicit "." is not one of its permitted forms.
+            self.assertNotIn("cwd", srv)
+            self.assertTrue(srv["args"][0].startswith("${PLUGIN_ROOT}/"), srv)
+            # T-156: portable clients expand only ${PLUGIN_ROOT} and
+            # ${PLUGIN_DATA}.  Emitting an env template for any other
+            # variable would reach the server literally — shadowing a valid
+            # host value and reading as "set".  Run roots are call-level.
+            self.assertNotIn("env", srv, "no env overrides in the portable config")
+
+    def test_portable_config_declares_no_unexpandable_templates(self) -> None:
+        text = (self.tmp / "mcp.json").read_text(encoding="utf-8")
+        self.assertNotIn("DESIGN_PLAYBOOK_RUN_ROOT", text)
+        self.assertNotRegex(
+            text,
+            r"\$\{[^}]*:-[^}]*\}",
+            "shell-default templates do not expand in portable clients",
+        )
+
+    def test_mcp_targets_exist_in_the_real_package(self) -> None:
+        # T-156: a manifest is not "installable" because two JSON strings
+        # match; the targets it names must exist in the package root.
+        data = self._mcp_json()
+        targets = [
+            srv["args"][0].removeprefix("${PLUGIN_ROOT}/")
+            for srv in data["mcpServers"].values()
+        ]
+        self.assertEqual(
+            targets, ["mcp/preview/server.py", "mcp/evidence/server.py"]
+        )
+        for rel in targets:
+            self.assertTrue((PKG / rel).is_file(), f"missing runtime target: {rel}")
+        self.assertTrue((PKG / "skills").is_dir())
+
+    def test_committed_snapshot_matches_the_generator(self) -> None:
+        for rel in ("plugin.json", "mcp.json"):
+            self.assertTrue((PKG / rel).is_file(), f"missing committed snapshot: {rel}")
+        _version, _out, entries = gen_mod.render_entries("agent-plugins", PKG)
+        for rel, content in entries:
+            committed = (PKG / rel).read_text(encoding="utf-8")
+            self.assertEqual(committed, content, f"stale snapshot: {rel}")
+
+    def test_declared_agents_equal_the_matrix_render(self) -> None:
+        # The pin: the declared surface list IS the matrix rendered.  Expected
+        # value computed independently (not via the generator's own helper), so
+        # a wrong filter in the implementation cannot duplicate itself here.
+        # It lives in our own extension namespace: clients that do not
+        # implement the namespace ignore it, and it is not portable core.
+        expected = [
+            {"id": row.agent, "tier": row.tier, "status": row.status}
+            for row in matrix_mod.MATRIX
+            if not row.native and row.generates
+        ]
+        self.assertEqual(self._declared_agents(), expected)
+
+    def test_dead_and_native_rows_are_not_advertised(self) -> None:
+        agents = self._declared_agents()
+        ids = {entry["id"] for entry in agents}
+        self.assertNotIn("roo-code", ids, "dead row must not be advertised")
+        self.assertNotIn("claude-code", ids, "native row owns its own layout")
+        self.assertIn("windsurf", ids, "a rebranded row still generates")
+        windsurf = next(e for e in agents if e["id"] == "windsurf")
+        self.assertEqual(windsurf["status"], "rebranded")
+
+    def test_a_newly_dead_row_drops_out_of_the_bundle(self) -> None:
+        # Counter-example to the pin above: flipping one row to dead removes it
+        # from the bundle without touching the bundle code.
+        original = gen_mod.MATRIX
+        gen_mod.MATRIX = tuple(
+            matrix_mod.AgentRow(agent="cursor", tier=2, renderer="cursor",
+                                status="dead")
+            if row.agent == "cursor" else row
+            for row in original
+        )
+        try:
+            ids = {e["id"] for e in gen_mod._agent_surface_entries()}
+        finally:
+            gen_mod.MATRIX = original
+        self.assertNotIn("cursor", ids)
+
+    def test_claude_layout_is_not_touched(self) -> None:
+        paths = [f["path"] for f in self.manifest["files"]]
+        self.assertFalse(any(p.startswith(".claude-plugin") for p in paths), paths)
+
+    def test_dry_run_writes_nothing(self) -> None:
+        before = {
+            p.relative_to(self.tmp).as_posix() for p in self.tmp.rglob("*")
+        }
+        manifest = gen_mod.render("agent-plugins", out_dir=self.tmp, dry_run=True)
+        self.assertEqual(len(manifest["files"]), 2)
+        after = {p.relative_to(self.tmp).as_posix() for p in self.tmp.rglob("*")}
+        self.assertEqual(after, before)
+
+    def test_incomplete_target_is_refused(self) -> None:
+        # An empty directory cannot host the layout: the manifest would name
+        # skills/ and mcp servers that are not there.  Refuse loudly rather
+        # than call the two JSON files an installable package.
+        with tempfile.TemporaryDirectory() as empty:
+            with self.assertRaises(ValueError) as caught:
+                gen_mod.render("agent-plugins", out_dir=Path(empty), dry_run=True)
+        message = str(caught.exception)
+        self.assertIn("package root", message)
+        self.assertIn("skills", message)
+
+    def _wrong_kind_root(
+        self, rel: str, *, as_directory: bool
+    ) -> Path:
+        """A temp root where *rel* has the wrong filesystem kind."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        self._complete_root(root)
+        path = root / rel
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            path.unlink()
+        if as_directory:
+            path.mkdir(parents=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("wrong kind", encoding="utf-8")
+        return root
+
+    def test_wrong_kind_skills_is_refused(self) -> None:
+        # §6.2: a fixed location with the wrong filesystem kind invalidates
+        # the component.  `exists()` alone accepted a regular file named
+        # `skills`, producing a manifest whose skills can never load.
+        root = self._wrong_kind_root("skills", as_directory=False)
+        with self.assertRaises(ValueError) as caught:
+            gen_mod.render("agent-plugins", out_dir=root, dry_run=False)
+        message = str(caught.exception)
+        self.assertIn("skills", message)
+        self.assertIn("directory", message)
+        self.assertFalse((root / "plugin.json").exists(), "refusal must write nothing")
+        self.assertFalse((root / "mcp.json").exists(), "refusal must write nothing")
+
+    def test_wrong_kind_preview_entry_is_refused(self) -> None:
+        root = self._wrong_kind_root("mcp/preview/server.py", as_directory=True)
+        with self.assertRaises(ValueError) as caught:
+            gen_mod.render("agent-plugins", out_dir=root, dry_run=True)
+        message = str(caught.exception)
+        self.assertIn("mcp/preview/server.py", message)
+        self.assertIn("regular file", message)
+
+    def test_wrong_kind_evidence_entry_is_refused(self) -> None:
+        root = self._wrong_kind_root("mcp/evidence/server.py", as_directory=True)
+        with self.assertRaises(ValueError) as caught:
+            gen_mod.render("agent-plugins", out_dir=root, dry_run=True)
+        message = str(caught.exception)
+        self.assertIn("mcp/evidence/server.py", message)
+        self.assertIn("regular file", message)
+
+    def test_valid_kinds_are_accepted_and_entries_are_usable(self) -> None:
+        # Green control for the wrong-kind counterexamples: a directory
+        # `skills` plus two regular-file entries (self.tmp from setUp) is a
+        # complete root, and the returned entries are the usable manifests.
+        _version, out, entries = gen_mod.render_entries("agent-plugins", self.tmp)
+        self.assertEqual(out, self.tmp)
+        self.assertEqual([rel for rel, _content in entries], ["plugin.json", "mcp.json"])
+        self.assertTrue((self.tmp / "skills").is_dir())
+        for rel in ("mcp/preview/server.py", "mcp/evidence/server.py"):
+            self.assertTrue((self.tmp / rel).is_file())
+
+    def test_contained_symlink_keeps_a_valid_kind(self) -> None:
+        # §4.1 allows links that resolve inside the plugin root; the kind
+        # check must not blanket-reject them (stat follows the link).  The
+        # payload lives *inside* the same temp root, so the links this test
+        # creates are genuinely contained — a link target outside the root
+        # would exercise the escaping case instead, which this control is not.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        payload = root / "_payload"
+        payload.mkdir()
+        self._complete_root(payload)
+        try:
+            os.symlink(payload / "skills", root / "skills", target_is_directory=True)
+            for rel in ("mcp/preview/server.py", "mcp/evidence/server.py"):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(payload / rel, root / rel)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlink creation unavailable: {exc}")
+        for rel in ("skills", "mcp/preview/server.py", "mcp/evidence/server.py"):
+            # Premise of the control: the target resolves inside the plugin
+            # root.  `relative_to` raises ValueError if the link escapes.
+            inside = (root / rel).resolve().relative_to(root.resolve())
+            self.assertTrue(inside.as_posix(), f"{rel} resolves inside the root")
+        _version, _out, entries = gen_mod.render_entries("agent-plugins", root)
+        self.assertEqual([rel for rel, _content in entries], ["plugin.json", "mcp.json"])
+
+    def test_default_target_is_the_package_root(self) -> None:
+        _version, out, _entries = gen_mod.render_entries("agent-plugins")
+        self.assertEqual(out.resolve(), PKG.resolve())
+
+    def test_render_entries_seam_matches_render(self) -> None:
+        version, out, entries = gen_mod.render_entries("agent-plugins", self.tmp)
+        self.assertEqual(out, self.tmp)
+        self.assertEqual(version, self.manifest["version"])
+        self.assertEqual(
+            [rel for rel, _c in entries], [f["path"] for f in self.manifest["files"]]
+        )
+        self.assertEqual(
+            [hashlib.sha256(c.encode("utf-8")).hexdigest() for _rel, c in entries],
+            [f["sha256"] for f in self.manifest["files"]],
+        )
+
+    def test_bundle_is_listed_by_cli(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(GENERATOR), "--list"],
+            capture_output=True, text=True, encoding="utf-8",
+            cwd=PKG, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("agent-plugins", result.stdout)
+
+
+class InstallLandingTests(unittest.TestCase):
+    """Install landing points (T-151 / I12).
+
+    Two landing classes, decided by the matrix row rather than by the
+    renderer: the native row keeps its own layout (the host reads the
+    package's ``skills/`` in place), every other row lands the same skills
+    tree under ``AGENTS_SKILLS_DIR`` in the consuming project."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # --- landing rule -----------------------------------------------------
+
+    def test_claude_row_has_no_generated_landing(self) -> None:
+        # Native row: the host consumes the package directly, so a landing
+        # copy would be a second inventory nobody loads.  The generator
+        # refuses loudly rather than writing one under another name.
+        row = matrix_mod.get_agent("claude-code")
+        self.assertTrue(row.native)
+        self.assertIsNone(row.skills_landing)
+        with self.assertRaises(NotImplementedError):
+            gen_mod.render("claude-code", out_dir=self.tmp, dry_run=False)
+        self.assertEqual(list(self.tmp.rglob("*")), [])
+
+    def test_non_claude_row_lands_at_agents_skills(self) -> None:
+        manifest = gen_mod.render("cursor", out_dir=self.tmp, dry_run=False)
+        landed = [p for p in self.tmp.rglob("*")
+                  if p.is_file()
+                  and p.relative_to(self.tmp).as_posix().startswith(_LANDING_PREFIX)]
+        self.assertTrue(landed, "a non-native row must land a skills tree")
+        for path in landed:
+            rel = path.relative_to(self.tmp).as_posix()
+            self.assertTrue(rel.startswith(_LANDING_PREFIX), rel)
+        # Every skill travels whole — SKILL.md plus the references it points
+        # at — so the landed copy is not a skill with broken links.
+        self.assertEqual(
+            {p.parent.name for p in landed if p.name == "SKILL.md"},
+            {d.name for d in (PKG / "skills").iterdir() if d.is_dir()},
+        )
+        for path in landed:
+            rel = path.relative_to(self.tmp / matrix_mod.AGENTS_SKILLS_DIR)
+            self.assertTrue((PKG / "skills" / rel).is_file(),
+                            f"landed {rel} has no package source")
+        # The host's own adapter is still written alongside the landing.
+        self.assertIn(".cursor/rules/design-playbook.mdc",
+                      [f["path"] for f in manifest["files"]])
+
+    def test_landing_is_verbatim_beside_the_stamped_skill(self) -> None:
+        gen_mod.render("cursor", out_dir=self.tmp, dry_run=False)
+        landing = self.tmp / matrix_mod.AGENTS_SKILLS_DIR
+        stamped = (landing / "ui-picker" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertTrue(stamped.startswith("---\n"))
+        self.assertIn(markers.MARKER_TEXT, stamped)
+        reference = (landing / "ui-picker" / "references" / "template.md").read_text(
+            encoding="utf-8")
+        source = (PKG / "skills" / "ui-picker" / "references" / "template.md").read_text(
+            encoding="utf-8")
+        self.assertEqual(reference, source, "references travel unmodified")
+
+    def test_init_alias_lands_through_the_documented_command(self) -> None:
+        # ``npx design-playbook init <agent>`` is the surface the docs tell a
+        # user to run; prove the landing survives that path, not just the
+        # in-process render.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found on PATH — skipping cli.js smoke")
+        out = self.tmp / "cli"
+        result = subprocess.run(
+            [node, str(CLI_JS), "init", "cursor", "--out", str(out)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            cwd=PKG, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0,
+                         f"cli.js init failed:\n{result.stdout}\n{result.stderr}")
+        self.assertTrue((out / matrix_mod.AGENTS_SKILLS_DIR / "design-playbook"
+                         / "SKILL.md").is_file())
+        self.assertTrue((out / ".cursor" / "rules" / "design-playbook.mdc").is_file())
+
+    def test_tier3_floor_keeps_its_agents_md_only_surface(self) -> None:
+        # The landing must not hand a tier more than the matrix declares:
+        # Tier-3 is the AGENTS.md floor, so its rows emit no skills tree even
+        # though they are non-native.
+        for row in matrix_mod.MATRIX:
+            if row.tier != 3:
+                continue
+            self.assertIsNone(row.skills_landing, row.agent)
+        # Counter-check: the boundary is the tier, not "nothing lands anywhere".
+        self.assertEqual(
+            {row.tier for row in matrix_mod.MATRIX if row.skills_landing}, {1, 2}
+        )
+        for agent in ("generic", "qoder", "trae", "amp"):
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                manifest = gen_mod.render(agent, out_dir=out, dry_run=False)
+                self.assertEqual([e["path"] for e in manifest["files"]], ["AGENTS.md"])
+                self.assertFalse((out / matrix_mod.AGENTS_SKILLS_DIR).exists(),
+                                 f"{agent}: a tier-3 row must not land a skills tree")
+
+    def test_landing_leaves_the_projects_own_skills_alone(self) -> None:
+        # .agents/skills/ is a shared directory: the landing writes only the
+        # package's own skill names, so a skill the project brought survives.
+        sibling = self.tmp / matrix_mod.AGENTS_SKILLS_DIR / "team-own" / "SKILL.md"
+        sibling.parent.mkdir(parents=True)
+        sibling.write_text("---\nname: team-own\n---\n\nteam rules\n", encoding="utf-8")
+        gen_mod.render("cursor", out_dir=self.tmp, dry_run=False)
+        self.assertEqual(sibling.read_text(encoding="utf-8"),
+                         "---\nname: team-own\n---\n\nteam rules\n")
+
+    def test_landing_is_not_written_into_the_package(self) -> None:
+        # Tier-1 snapshots are regenerated inside the package; a
+        # project-level landing there would be a copy nobody reads (and the
+        # repository's own ignored .agents/ area).
+        _version, out, entries = gen_mod.render_entries("codex", PKG)
+        self.assertEqual(out, PKG)
+        self.assertFalse(
+            any(rel.startswith(_LANDING_PREFIX) for rel, _c in entries),
+            [rel for rel, _c in entries],
+        )
+
+    # --- the second marketplace layout ------------------------------------
+
+    def _committed_catalog(self) -> str:
+        return (ROOT / ".agents" / "plugins" / "marketplace.json").read_text(
+            encoding="utf-8")
+
+    def test_second_format_catalog_is_generated_not_hand_typed(self) -> None:
+        # The drift pin: the committed catalog must be exactly what the
+        # generator renders.  Editing it by hand fails here.
+        manifest = gen_mod.render("agents-marketplace", out_dir=self.tmp, dry_run=False)
+        self.assertEqual(
+            [f["path"] for f in manifest["files"]],
+            [".agents/plugins/marketplace.json"],
+        )
+        written = (self.tmp / ".agents" / "plugins" / "marketplace.json").read_text(
+            encoding="utf-8")
+        self.assertEqual(written, self._committed_catalog())
+
+    def test_second_format_catalog_is_sourced_from_the_canonical_manifest(self) -> None:
+        catalog = json.loads(self._committed_catalog())
+        canonical = json.loads(
+            (PKG / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(catalog["name"], canonical["name"])
+        entry = catalog["plugins"][0]
+        self.assertEqual(entry["name"], canonical["name"])
+        # The catalog advertises the package the matrix renders for, so the
+        # entry and the rows cannot point at different trees.
+        path = entry["source"]["path"]
+        self.assertEqual((ROOT / path).resolve(), PKG.resolve())
+
+    def test_second_format_catalog_carries_no_invented_host_keys(self) -> None:
+        # Agent Plugins' own vocabulary excludes agents/commands/hooks from
+        # its manifests: the surface list lives in the portable bundle's
+        # plugin.json (matrix-rendered), not as an unknown key in a catalog
+        # a foreign host parses.
+        catalog = json.loads(self._committed_catalog())
+        self.assertEqual(set(catalog), {"name", "interface", "plugins"})
+        self.assertEqual(
+            set(catalog["plugins"][0]),
+            {"name", "source", "policy", "category"},
+        )
+
+    def test_second_format_catalog_has_a_drift_gate_registered(self) -> None:
+        # generated_artifacts.py is the register validate.py walks: an
+        # artifact with no row has no gate and can ship stale.
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import generated_artifacts  # noqa: E402
+
+        names = {a.name for a in generated_artifacts.ARTIFACTS}
+        self.assertIn("agents marketplace catalog", names)
+        for artifact in generated_artifacts.ARTIFACTS:
+            if artifact.name != "agents marketplace catalog":
+                continue
+            self.assertIn("adapter_matrix", artifact.source)
+            self.assertEqual(artifact.generator,
+                             "packages/design-playbook/scripts/generate_adapter.py")
+            self.assertEqual(artifact.artifacts,
+                             (".agents/plugins/marketplace.json",))
+            self.assertEqual(artifact.gate, "tests/test_adapter_generator.py")
 
 
 if __name__ == "__main__":

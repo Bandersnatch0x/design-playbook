@@ -7,6 +7,7 @@ refused rather than silently opened.
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ from pathlib import Path
 
 from design_playbook_workbench.errors import UNSUPPORTED, WorkbenchError
 from design_playbook_workbench.store import (
+    DEFAULT_DATA_DIR_NAME,
     SCHEMA_VERSION,
     Store,
     WorkbenchDataDirectory,
@@ -41,6 +43,24 @@ class DataDirectoryTest(unittest.TestCase):
     def test_default_data_dir_can_be_overridden_by_environment(self) -> None:
         chosen = default_data_dir({"DESIGN_PLAYBOOK_WORKBENCH_DATA_DIR": r"C:\x\y"})
         self.assertEqual(str(chosen), r"C:\x\y")
+
+    def test_default_data_dir_falls_back_to_the_platform_location(self) -> None:
+        chosen = default_data_dir({})
+        self.assertEqual(chosen.name, DEFAULT_DATA_DIR_NAME)
+
+    def test_default_data_dir_prefers_the_platform_environment_location(self) -> None:
+        if os.name == "nt":
+            chosen = default_data_dir({"LOCALAPPDATA": r"C:\Users\maintainer\AppData\Local"})
+            self.assertEqual(
+                chosen,
+                Path(r"C:\Users\maintainer\AppData\Local") / DEFAULT_DATA_DIR_NAME,
+            )
+        else:
+            chosen = default_data_dir({"XDG_DATA_HOME": "/home/maintainer/.local/share"})
+            self.assertEqual(
+                chosen,
+                Path("/home/maintainer/.local/share") / DEFAULT_DATA_DIR_NAME,
+            )
 
 
 class MigrationTest(unittest.TestCase):

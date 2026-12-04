@@ -434,6 +434,185 @@ specification prerequisites (Stage S): the listed registry entries, the
 own dated amendment there. This pointer changes no boundary above, and the
 ADR-0045 spend gate otherwise remains in force.
 
+## Amendment (2026-10-25): bounded self-use exception for a macOS CI leg
+
+The maintainer explicitly authorized, on 2026-10-25, a bounded exception that
+adds one macOS leg to the existing browser-matrix job in
+`.github/workflows/ci.yml`. This is test-infrastructure hardening of an
+already-authorized surface, not a new capability. The authorized boundary is:
+
+- one additional matrix entry in the CI browser job only, running the same
+  pytest selections the Windows and ubuntu legs already run;
+- the Chromium install path already documented in the workflow
+  (ticket-06 default, with the documented fallback when macOS needs system
+  dependencies);
+- the locale chain pinned to `zh_CN.UTF-8` on the new leg, matching the
+  existing `ui_locale.py` LANG resolution chain that the narrow-viewport
+  assertions depend on.
+
+The exclusions are: no release, tag, publish, catalog submission or
+recruitment; no change to the release workflows' publish semantics; no new
+runner image claims beyond macOS; no claim of cross-platform support for the
+plugin's product surface; no new capability declaration of any kind. A red
+macOS leg is treated like any CI failure: diagnose first, never widen an
+assertion to pass.
+
+Authorization is NOT a completion claim. This is one CI leg on one hosted
+runner, not evidence that the plugin is validated on macOS, and it does not
+satisfy the external trial gate. The ADR-0045 spend gate otherwise remains in
+force.
+
+## Amendment (2026-11-02): bounded architecture-deepening round over shipped surfaces
+
+The maintainer explicitly authorized, on 2026-11-02, a bounded
+architecture-deepening round. It restructures modules that already ship; it
+adds no capability, no gate, no registry entry and no adapter row. It is an
+exception to the spend gate, not evidence that `G-RO-TRIAL-PASS` has passed and
+not a reopening of the general capability lane.
+
+The authorized boundary is four changes, each delivered on its own feature
+branch behind its own pull request, and each an equivalent restructuring: the
+observable behaviour, the error strings, the ordering and the stored shapes are
+unchanged unless a sentence below says otherwise.
+
+- **Preview transaction surface.** `mcp/preview/transaction.py` absorbs
+  `entry_io.py` and `preview_request.py` back into the module that owns the
+  transaction. Both pass-through modules are deleted, together with the
+  `test_transaction_module_surface.py` assertion that pins their existence. The
+  `atomic_write` primitive those modules carried, which `locking.py` also uses,
+  moves into `locking.py` so the import direction stays one-way.
+- **Preview contract vocabulary and net-effect mirror.**
+  `scripts/generate_visual_contract.py` keeps `mcp/preview/visual_batch.py` as
+  the single owner of the values the client reads, and stops emitting the six
+  server-only constants no client reads. Separately, the client-side net-effect decision
+  in `mcp/preview/control.review.js` gains a node-harness comparison against the
+  server-side decision in `visual_batch.py`. Where the two disagree on case
+  folding, the client's behaviour governs and the server changes to match,
+  because the client's decision is what a reviewer sees.
+- **Run-snapshot shape owner and repair-packet lockstep.**
+  `mcp/run_console/snapshot_v1.schema.json` becomes the single owner of the
+  seven-part snapshot shape, and the client's list of those parts is generated
+  from it. The repair-packet lockstep gains an object comparison through the
+  existing node harness, and the `_next_action_field` divergence between
+  `mcp/run_console/repair_packet.py` and `mcp/run_console/app.js` is closed.
+- **Workbench mutation gate and response envelope.** The six workbench mutation
+  steps move behind one module in
+  `packages/design-playbook-workbench/design_playbook_workbench/`, whose
+  interface takes the operation, the kind, a row loader and an apply callback;
+  replay, authorization, load verification, counter comparison, transaction and
+  record stay behind that seam. The workbench server's route table and its
+  response envelope each get a single owner. No counter enforcement is added,
+  and the client-side route derivation is explicitly out of scope.
+
+The exclusions are: no new skill, command, gate, collector, registry entry,
+adapter row, MCP server or runtime; no Stage R or Stage W runtime migration
+(ADR-0048); no counter enforcement, which stays a separate undelivered ticket;
+no release, tag, publish, catalog submission or recruitment; no change to the
+Content-Security-Policy surfaces, to the ADR-0008 feedback-floor semantics, or
+to the `writesSource: false` boundary; no change to the workbench distribution
+boundary or to its loopback threat model; and no work outside the files named
+above and the tests that pin them.
+
+**Amendment (2026-11-04, T-127 — work-request counter enforcement).**
+Maintainer-authorized with the architecture follow-up batch. `work_requests`
+writes now compare the request counter through the one mutation gate:
+`consent`, `cancel`, `retry`, `reject`, `claim`, `heartbeat`, `submit_result`
+and `fail_attempt` require the caller's `expectedCounter` and refuse a stale
+or absent one. The workbench client reads the current row before acting, so
+an agent write between render and click is a conflict rather than a lost
+update. The Agent client reads the counter through its request-bound
+capability without requiring the `read-context` grant: the counter is
+concurrency metadata, while `read-context` gates the context payload.
+Proposals have no counter column; the payload digest is their
+concurrency unit, recorded in `CONTEXT.md`. Project archives and context
+selections keep `require_counter=False`: the former takes no client counter,
+the latter carries the canvas counter, and both stay outside this amendment.
+This lifts the "no counter enforcement" exclusion for work-request rows only;
+every other exclusion above stays in force. No release, tag, or publish is
+authorized by this amendment.
+
+The plugin gains no source writer; `writesSource` stays false and the G5
+boundary is unchanged. Authorization to implement is NOT a completion claim:
+delivery requires every change to pass the full repository gates — the three
+quick scripts, the full non-browser suite, the browser matrix, the drift and
+parity checks, and a baseline run on `main` to compare against — and requires
+the existing assertions to remain unweakened. This bounded exception does not
+satisfy the external trial gate, and the ADR-0045 spend gate otherwise remains
+in force.
+
+## Amendment (2026-11-06): the research backlog is authorized
+
+The maintainer authorized the remaining work items in the 2026-11-05 ecosystem
+research by an explicit "authorize everything" decision. This amendment names
+that scope so later work does not have to relitigate it item by item. It
+reopens the clauses the earlier record held shut, and only for the items named
+here:
+
+- **Edit-time hook (S1).** A provider-native hook surface may be added for
+  Tier-1 hosts, so declared machine-checkable rules can fire on edit instead of
+  relying on the agent remembering to run them. Hosts without a hook event keep
+  the skill-side path.
+- **Agent Plugins generation face (S4) and adapter lifecycle state (S7).**
+  Adapter breadth reopens to the extent of adding a generated Agent Plugins
+  manifest from the existing matrix and recording per-row lifecycle
+  (`active`, `deprecated`, `rebranded`, `dead`) with successors. It does not
+  justify new adapters for products that no longer exist; rows are marked, not
+  multiplied.
+- **Distribution (I12).** Package landing points and marketplace entry points
+  may be prepared, including a `.agents/skills` default landing point and a
+  second marketplace layout. Public submission and publication stay a concrete
+  external step: the maintainer sees the exact artifact before it is pushed to
+  a public catalog.
+- **Declaration-to-render closure (S5, S8).** The baseline verifier may enter a
+  gate and emit stable finding codes, and rendered computed values may be
+  probed against declared scales.
+- **Pipeline machine artifacts (I3, I4).** The Fill stage may gain a machine
+  artifact, and decision reports and the reference contract may gain
+  gate-consumed structure.
+- **Review independence and repair evidence (I7, I8, I9, I10).** Review may run
+  isolated from the producing session, repair claims may require paired
+  before/after evidence, coverage enumeration may precede acceptance, and
+  skip-excuse tables may name the blocked-not-passed consequence.
+- **Context budget (I11).** The registry split clause may be revisited, which
+  supersedes the earlier recorded reading that the clause could never trigger.
+  Implemented 2026-11-07 (T-154): entries are split by ID prefix into
+  per-family part files under `rules/` while `rules.md` stays the index
+  carrying the global entry order. ID prefixes are physical part names, not
+  capability-domain groups, so the >30-entry / >3-domain trigger and every
+  rule's D4 domain are unchanged; the clause now measures the loaded layout.
+
+Authorization to implement is not a completion claim. Every item still lands
+through its own ticket with the full repository gates, unweakened assertions,
+and a two-axis review. The spend gate above otherwise remains in force, and no
+item here changes the preview floor, the evidence binding rule, or the
+confirmation authority.
+
+## Amendment (2026-11-07): repaired-blocker evidence enforcement
+
+The maintainer authorized the remaining research backlog on 2026-11-06, which
+names repair claims requiring paired before/after evidence (I8). This amendment
+records the resulting acceptance semantics so later work does not relitigate
+them item by item:
+
+> Complete acceptance derives proof obligations from each uniquely closed
+> blocking finding. A finding names its declared L6 criteria; unknown
+> association or proof type is blocked, never an implicit legacy exemption.
+> Visible-state repairs require a named before/after pair belonging to that
+> closure; other proof types retain their declared retest obligations and do
+> not require screenshots. Evidence references share the existing G6 binding
+> and captured-file-integrity owner. Declared hashes must match captured bytes;
+> required repair pairs must carry hashes. Unchanged image bytes establish
+> insufficient visual change evidence, not functional failure; changed bytes do
+> not establish criterion success. Explicit legacy and selective validation
+> retain structural scope. The finding `criteria:` field and precise nonvisual
+> proof tokens are part of this amendment, not retroactive claims about older
+> reports.
+
+The amendment adds no capture type, no manifest protocol, and no second
+integrity authority. Authorization to implement is not a completion claim:
+delivery still requires the ticket's full repository gates, unweakened
+assertions, and a two-axis review.
+
 ## Release authorization
 
 The gate above requires a separate maintainer decision for each release. The
@@ -442,13 +621,15 @@ block and refuses the tag when it is missing, malformed, or names another tag.
 
 ```release-authorization
 {
-  "tag": "v0.25.5",
+  "tag": "v0.25.9",
   "decision": "approved",
   "authority": "maintainer",
-  "reason": "Lands the preview control shell consolidation and the personal asset workbench, which ships as its own package rather than in the plugin artifact. The maintainer reviewed the workbench's A01-A15 ledger and accepted that two items stay not-run: human keyboard acceptance (two subjective checks) and a second physical clean machine. Both are recorded as not-run in the delivery ticket, not as passes."
+  "reason": "Patch release by the maintainer's 2026-11-11 decision to publish the smallest increment from v0.25.8. It restores the pre-v0.25.8 conditional scope of the G6 evidence gate when no explicit evidence authority is given, while complete acceptance stays fail-closed through the required-evidence gate; it also canonicalizes the leading criterion token to L6.<n> across ledger syntax, repair evidence, point-back projection, and owner publication, prefixes manifest references exactly once, and corrects the authority diagnostics. No command, skill, or MCP server is added or removed. Public catalog submission remains paused.",
+  "contentSha256": "762e1cc9137ff24c40987a699edf11cf3abc9b917dc569fb37e62436c5821574"
 }
 ```
 
-The record is tag-only: it does not bind to a content hash, so a change after
-this decision does not silently invalidate it. A release whose content matters
-to the approver should add `contentSha256`.
+The record binds to `contentSha256`: SHA-256 over HEAD's tracked entries with
+this ADR excluded, so the approval names the exact tree it authorizes. A change
+to any tracked file other than this ADR invalidates the binding until a new
+decision is recorded.

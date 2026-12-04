@@ -8,6 +8,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,9 +42,15 @@ def _make_inventory_tree(
     skills: tuple[str, ...] = ("design-playbook", "ui-picker"),
     commands: tuple[str, ...] = ("design-io", "run-review"),
     scripts: tuple[str, ...] = ("audit_preferences.py", "validate_run.py"),
+    agents: tuple[str, ...] = ("ui-evaluator",),
     with_manifest: bool = True,
+    with_portable_manifests: bool = True,
+    with_agents: bool = True,
 ) -> None:
     _write_json(root / "package.json", {"name": "design-playbook", "version": version})
+    if with_portable_manifests:
+        _write_json(root / "plugin.json", {"name": "design-playbook", "version": version})
+        _write_json(root / "mcp.json", {"mcpServers": {}})
     for name in skills:
         skill = root / "skills" / name
         skill.mkdir(parents=True)
@@ -52,6 +59,11 @@ def _make_inventory_tree(
         command = root / "commands" / f"{name}.md"
         command.parent.mkdir(parents=True, exist_ok=True)
         command.write_text(f"# {name}\n", encoding="utf-8")
+    if with_agents:
+        for name in agents:
+            agent = root / "agents" / f"{name}.md"
+            agent.parent.mkdir(parents=True, exist_ok=True)
+            agent.write_text(f"---\nname: {name}\n---\n", encoding="utf-8")
     for name in scripts:
         script = root / "scripts" / name
         script.parent.mkdir(parents=True, exist_ok=True)
@@ -91,15 +103,20 @@ class InventoryTests(unittest.TestCase):
             "version": "0.10.0",
             "skills": ["design-playbook", "ui-picker"],
             "commands": ["design-io", "run-review"],
+            "agents": ["ui-evaluator"],
             "scripts": ["audit_preferences", "validate_run"],
             "mcp_servers": [
                 "design-playbook-evidence",
                 "design-playbook-preview",
             ],
+            "portable_manifests": ["mcp.json", "plugin.json"],
         }
         for inventory in (plugin, npm):
             self.assertEqual(
-                {key: inventory[key] for key in ("version", "skills", "commands", "scripts", "mcp_servers")},
+                {key: inventory[key] for key in (
+                    "version", "skills", "commands", "agents", "scripts",
+                    "mcp_servers", "portable_manifests",
+                )},
                 expected,
             )
         self.assertEqual(set(plugin["mcp_entrypoints"]), set(expected["mcp_servers"]))
@@ -157,6 +174,246 @@ class InventoryTests(unittest.TestCase):
         expected = smoke._source_expectations()
         self.assertIn("audit_preferences", expected["scripts"])
         self.assertIn("validate_run", expected["scripts"])
+
+    def test_source_expectations_include_the_portable_bundle(self) -> None:
+        self.assertEqual(
+            smoke._source_expectations()["portable_manifests"],
+            ["mcp.json", "plugin.json"],
+        )
+
+    def test_source_expectations_include_the_evaluator_agent(self) -> None:
+        self.assertEqual(
+            smoke._source_expectations()["agents"], ["ui-evaluator"]
+        )
+
+    def test_portable_bundle_missing_from_npm_fails_closed(self) -> None:
+        """T-156: plugin.json + mcp.json are the portable entry surface. If
+        files[] omits them, the installed package has no portable plugin and
+        the smoke must name the missing surface, not pass on version alone."""
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            shipped = Path(tmp) / "shipped"
+            _make_inventory_tree(source)
+            _make_inventory_tree(shipped, with_portable_manifests=False)
+            expected = smoke._inspect_npm_inventory(source)
+            actual = smoke._inspect_npm_inventory(shipped)
+
+        with self.assertRaisesRegex(smoke.SmokeFailure, "portable_manifests mismatch"):
+            smoke._assert_inventory(actual, expected, "npm package")
+
+    def test_agent_definition_missing_from_npm_fails_closed(self) -> None:
+        """T-160: a fork skill whose agent definition is not in files[] falls
+        back to the host's general-purpose child silently. The shipped
+        inventory must name the missing agents surface, not pass on version."""
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            shipped = Path(tmp) / "shipped"
+            _make_inventory_tree(source)
+            _make_inventory_tree(shipped, with_agents=False)
+            expected = smoke._inspect_npm_inventory(source)
+            actual = smoke._inspect_npm_inventory(shipped)
+
+        self.assertEqual(expected["agents"], ["ui-evaluator"])
+        self.assertEqual(actual["agents"], [])
+        with self.assertRaisesRegex(smoke.SmokeFailure, "agents mismatch"):
+            smoke._assert_inventory(actual, expected, "npm package")
+
+
+def _npm_pack_files(package_dir: Path, npm: str) -> set[str]:
+    """The file list npm would publish from *package_dir*."""
+    completed = subprocess.run(
+        [npm, "pack", "--dry-run", "--ignore-scripts", "--json"],
+        cwd=package_dir,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=180,
+        check=True,
+    )
+    return {entry["path"] for entry in json.loads(completed.stdout)[0]["files"]}
+
+
+def _missing_portable_manifests(membership: set[str]) -> set[str]:
+    return {"plugin.json", "mcp.json"} - membership
+
+
+def _pack_tarball(package_dir: Path, npm: str, destination: Path) -> Path:
+    """Pack *package_dir* for real — the tarball bytes are the artifact."""
+    completed = subprocess.run(
+        [npm, "pack", "--ignore-scripts", "--json", "--pack-destination", str(destination)],
+        cwd=package_dir,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=180,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise AssertionError(
+            f"npm pack exit {completed.returncode}: {completed.stderr[-2000:]}"
+        )
+    [entry] = json.loads(completed.stdout)
+    return destination / entry["filename"]
+
+
+def _extract_tarball(tarball: Path, destination: Path) -> Path:
+    """Extract *tarball* into a fresh temp directory; never the live tree."""
+    destination.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tarball, "r:gz") as archive:
+        archive.extractall(destination, filter="data")
+    return destination / "package"
+
+
+_PACKED_WIRE = "".join(
+    json.dumps(message) + "\n"
+    for message in (
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        },
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    )
+)
+
+
+def _packed_server_versions(package_root: Path) -> dict[str, dict[str, object]]:
+    """Run both packed stdio servers and return their initialize/tools reply."""
+    observed: dict[str, dict[str, object]] = {}
+    for server in ("preview", "evidence"):
+        completed = smoke._run_command(
+            [
+                sys.executable,
+                "-X",
+                "utf8",
+                str(package_root / "mcp" / server / "server.py"),
+            ],
+            cwd=package_root,
+            timeout=60,
+            input_text=_PACKED_WIRE,
+        )
+        responses = {
+            payload["id"]: payload
+            for payload in map(json.loads, completed.stdout.splitlines())
+            if isinstance(payload, dict) and isinstance(payload.get("id"), int)
+        }
+        info = responses[1]["result"]["serverInfo"]
+        observed[server] = {
+            "name": info.get("name"),
+            "version": info.get("version"),
+            "tools": [tool["name"] for tool in responses[2]["result"]["tools"]],
+        }
+    return observed
+
+
+def _assert_packed_versions_match(package_root: Path) -> dict[str, dict[str, object]]:
+    """The packed servers must report the version of the package they ship in."""
+    declared = json.loads(
+        (package_root / "package.json").read_text(encoding="utf-8")
+    )["version"]
+    observed = _packed_server_versions(package_root)
+    for server, info in observed.items():
+        if info["version"] != declared:
+            raise AssertionError(
+                f"packed {server} initialize.version {info['version']!r} "
+                f"does not match package.json version {declared!r}"
+            )
+    return observed
+
+
+class PortableBundlePackagingTests(unittest.TestCase):
+    """T-156: the portable bundle is a distribution surface, not just a
+    committed snapshot — the real pack inventory must carry both manifests."""
+
+    def setUp(self) -> None:
+        self.npm = shutil.which("npm")
+        if self.npm is None:
+            self.skipTest("npm not found on PATH — skipping tarball membership")
+
+    def test_package_tarball_ships_the_portable_bundle(self) -> None:
+        membership = _npm_pack_files(ROOT / "packages" / "design-playbook", self.npm)
+        self.assertEqual(
+            _missing_portable_manifests(membership),
+            set(),
+            "plugin.json/mcp.json must be in package.json files[]",
+        )
+
+    def test_package_tarball_ships_the_evaluator_agent(self) -> None:
+        # T-160: the fork target must exist in the published tarball, not only
+        # in the source tree — an omitted agents/ entry silently downgrades
+        # the isolated review to the host's general-purpose child.
+        membership = _npm_pack_files(ROOT / "packages" / "design-playbook", self.npm)
+        self.assertIn("agents/ui-evaluator.md", membership)
+
+    def test_a_files_allowlist_without_the_bundle_is_red(self) -> None:
+        # The counterexample: the same check over a package whose files[]
+        # omits the two manifests names exactly what is missing.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp)
+            _write_json(
+                fixture / "package.json",
+                {"name": "fixture-pkg", "version": "0.0.0", "files": ["index.js"]},
+            )
+            (fixture / "index.js").write_text("", encoding="utf-8")
+            membership = _npm_pack_files(fixture, self.npm)
+
+        self.assertEqual(
+            _missing_portable_manifests(membership),
+            {"mcp.json", "plugin.json"},
+        )
+
+
+class PackedMcpVersionTests(unittest.TestCase):
+    """T-161: the published tarball must carry the MCP version of record.
+
+    ``mcp/version.py`` reads ``.claude-plugin/plugin.json`` as its only
+    authority, so the npm ``files`` allowlist must ship that exact file. Only
+    a real pack plus a real stdio handshake proves the installed package
+    reports its own version; a source-tree probe or mocked transport passes
+    while the tarball silently reports ``0.0.0``.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.npm = shutil.which("npm")
+        if cls.npm is None:
+            raise unittest.SkipTest("npm not found on PATH — skipping packed MCP version")
+        cls._tmp = tempfile.TemporaryDirectory(prefix="packed-mcp-version-")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls.package_dir = ROOT / "packages" / "design-playbook"
+        cls.tarball = _pack_tarball(cls.package_dir, cls.npm, Path(cls._tmp.name))
+
+    def _extracted(self, name: str) -> Path:
+        return _extract_tarball(self.tarball, Path(self._tmp.name) / name)
+
+    def test_packed_servers_report_the_packaged_version(self) -> None:
+        package_root = self._extracted("positive")
+        observed = _assert_packed_versions_match(package_root)
+
+        self.assertTrue(
+            (package_root / ".claude-plugin" / "plugin.json").is_file(),
+            "the tarball must carry mcp/version.py's only version source",
+        )
+        self.assertEqual(
+            {server: info["tools"] for server, info in observed.items()},
+            {
+                "preview": ["preview_prototype"],
+                "evidence": ["execute_capture_plan"],
+            },
+        )
+
+    def test_version_assertion_rejects_a_tarball_without_the_manifest(
+        self,
+    ) -> None:
+        # Negative control: removing the canonical manifest from the extracted
+        # temp package (never the live tree) makes both servers report 0.0.0,
+        # which the version assertion must reject rather than pass.
+        package_root = self._extracted("negative")
+        (package_root / ".claude-plugin" / "plugin.json").unlink(missing_ok=True)
+
+        with self.assertRaisesRegex(AssertionError, r"0\.0\.0"):
+            _assert_packed_versions_match(package_root)
 
 
 class InstalledMetadataTests(unittest.TestCase):

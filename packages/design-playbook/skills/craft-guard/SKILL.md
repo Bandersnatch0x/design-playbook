@@ -11,6 +11,22 @@ When a verified design-baseline binding exists (`status: ready`), use that path 
 
 When a persistent contract v1 is bound for the run (`contract-bind.json` / `scripts/contract_v1.py`), honor decided visual and craft constraints from that contract and reject unknown contract schema versions. Do not invent page or component inheritance layers.
 
+## Check intensity
+
+Read check intensity from the registry's `authority`, `severity-default`, and `status`. Keep the existing severity axis: S3 is highest, S2 is intermediate, S1 is observation, and S0 is positive or info. These labels add no field or parallel severity schema.
+
+| Intensity | Registry mapping | Recording duty |
+| --- | --- | --- |
+| Hard check | An unresolved S3 / fact constraint for safety, accessibility, or factual accuracy | Do not waive the violation within the run. Hand the evidence and owning constraint to the evaluator for its existing blocking-fact check. Missing proof is `blocked`, not a failed observation or a waiver. |
+| Waiver-recorded check | S2 entries eligible for a run-level exemption under their `status` | If leaving a hit unfixed under an exemption, record `ID@version`, an observable reason, and an evidence reference in the audit row or finding. Keep the hit visible; an exemption is not a `clear` result. |
+| Observation check | S1, or S0 for positive or info | Report the observation with evidence. Do not add a blocking contribution. |
+
+`status` controls execution and exemption authority, not severity. An `advisory` entry permits an evidence-bound run exemption where eligible. A persistent exemption of a `machine-enforced` entry requires user governance and its paired decision-log record, as defined by the [registry](../design-playbook/references/rules.md). Do not execute draft or deprecated entries as active constraints, promote a rule, waive a structural gate, or change the evaluator's severity, disposition, or verdict rules here.
+
+Registered examples: `A11Y-01@1` requires accessible names as an S3 / fact hard check. `CRAFT-01@1` is an S2 / judgment check with an evidence-bound run-exemption path. `CRAFT-05@1` is an S1 / judgment observation.
+
+"By design" without a cited declaration and evidence is not a waiver. An entry's `exceptions` field is a rule-internal exception, not a run exemption. Verify its declared condition against the spec, bound baseline, or reference contract and cite that condition. Neither a waiver nor an exception can turn missing required proof into a pass.
+
 ## Apply (checklist)
 
 Treat as exhaustive for the surface under edit.
@@ -46,7 +62,7 @@ past timeout-at                  timeout + retry (or cancel)
 
 ### Replace AI slop with the target look
 
-For implemented UI, evaluate registry-entry applicability predicates in [`../design-playbook/references/rules.md`](../design-playbook/references/rules.md). Use the subset declared by the active spec and contract, or the full catalog when none is declared. Run every entry whose predicate evaluates to `applicable` against rendered UI plus relevant source. Execution protocol and the row format live in [`references/detectors.md`](references/detectors.md). Write exactly one seven-column audit row per **applicable** entry to `.scratch/<run>/craft-guard.md`:
+For implemented UI, evaluate registry-entry applicability predicates in the registry index [`../design-playbook/references/rules.md`](../design-playbook/references/rules.md) and its `rules/` part files. Use the subset declared by the active spec and contract, or the full catalog when none is declared. Run every entry whose predicate evaluates to `applicable` against rendered UI plus relevant source. Execution protocol and the row format live in [`references/detectors.md`](references/detectors.md). Write exactly one seven-column audit row per **applicable** entry to `.scratch/<run>/craft-guard.md`:
 
 | ID@ver | Applicability | Predicate reason / missing proof | Result | Rendered evidence | Source evidence | Exception check | Positive fix |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -63,8 +79,20 @@ The host model may have no vision (text-only input). Renders stay **path-bound**
 | Weighted modules | Equal white card grid |
 | State-explaining motion | Bounce and elastic decoration |
 
-[`references/craft.md`](references/craft.md), **required when the surface has L4 interactive zones** (per-zone hover and motion affordance, with its own Done when). Also holds edge craft (failure and permission feedback, rounded-corners and shadows, charts).
+[`references/craft.md`](references/craft.md) contains Craft value checks for corners, boundaries, icon weight, hover capability, and motion timing. Read it for those properties and whenever the surface has L4 interactive zones. Its affordance checks have their own Done when. Baseline tokens take precedence; an undeclared value becomes a confirmation question, not a universal number. The reference also covers failure and permission feedback and charts.
 
 ## Completion
 
 **Done when:** hierarchy, every in-scope wait and fail path, and every animation pass their checks. If the surface has L4 interactive zones, every zone's affordance passes its checks (per `references/craft.md`). Implemented UI also records exactly one seven-column audit row for every registry craft entry whose applicability predicate evaluates to `applicable`, with no unexplained missing proof. Residual hits and blocked proof are handed to `ui-evaluator`. Audit rows do not assign source, severity, or verdict. Machine check right after writing craft-guard.md: `python scripts/g8_run_registry.py .scratch/<run>/craft-guard.md`.
+
+## Excuse table
+
+Every row is an excuse for skipping a row or a run, paired with the consequence that already applies. No row adds a penalty.
+
+| Excuse | Why it does not hold | Existing consequence |
+| --- | --- | --- |
+| "There is no rendered proof to check" | Missing rendered or source proof is `blocked`, never a silent clear | The row records `blocked`; that proof gap reaches evaluation and cannot be a craft pass |
+| "The surface has no interactive zones, so affordance checks do not apply" | `not-applicable` requires an observable reason | The blank or unexplained row is invalid |
+| "I did not recognize the registry ID, so I skipped the entry" | Unknown registry IDs fail at this stage | The detector run fails; there is no partial pass |
+| "Human eye said it is better now" | Judgment is not a row, and a row needs its two evidence columns | Without that proof the row is `blocked`, never a silent clear |
+| "Good enough to ship, polish comes later" | Proof, not polish, is the gate here | Unproved rows stay `blocked` and are handed to `ui-evaluator` |

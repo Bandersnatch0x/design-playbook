@@ -2,8 +2,11 @@
 """Regression-test the deterministic run seam and its diagnostics."""
 
 import hashlib
+import importlib.util
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,9 +19,38 @@ RUN_STATUS = PACKAGE / "scripts" / "run_status.py"
 FIX = HERE / "fixtures"
 PASS = FIX / "pass"
 FAIL = FIX / "fail"
+# Reports that only satisfy the pre-2026-11 non-strict mode. They are valid
+# solely under the explicit --legacy opt-out.
+LEGACY = FIX / "legacy"
+
+_BASELINE_OWNER_PATH = (
+    PACKAGE / "skills" / "design-baseline" / "scripts" / "design_baseline.py")
+_BASELINE_SPEC = importlib.util.spec_from_file_location(
+    "design_baseline_seam", _BASELINE_OWNER_PATH)
+if _BASELINE_SPEC is None or _BASELINE_SPEC.loader is None:
+    raise RuntimeError(f"cannot load baseline owner: {_BASELINE_OWNER_PATH}")
+design_baseline = importlib.util.module_from_spec(_BASELINE_SPEC)
+_BASELINE_SPEC.loader.exec_module(design_baseline)
+
+# Executable complete-acceptance fixtures need first-party source for a real
+# baseline binding; the static example projects ship none.
+THEME_CSS = """:root {
+  --color-background: #ffffff;
+  --color-surface: #f7f8fa;
+  --color-text: #1a1a1a;
+  --color-primary: #2457d6;
+}
+body { font-family: Inter, system-ui, sans-serif; }
+"""
 
 
 def run(spec: Path, pointback: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+    """Invoke the CLI exactly as a user would: no injected strictness flag.
+
+    A bare call therefore exercises the fail-closed default. Tests that judge
+    one legacy gate on a legacy-shaped fixture name ``run_legacy`` (or pass
+    ``--legacy`` themselves) so the downgrade is part of the test's intent.
+    """
     return subprocess.run(
         [sys.executable, str(VALIDATOR), str(spec), str(pointback), *extra],
         capture_output=True,
@@ -27,13 +59,27 @@ def run(spec: Path, pointback: Path, *extra: str) -> subprocess.CompletedProcess
     )
 
 
+def run_legacy(
+    spec: Path, pointback: Path, *extra: str
+) -> subprocess.CompletedProcess[str]:
+    """Explicit --legacy opt-out: the pre-2026-11 structural reading."""
+    return run(spec, pointback, "--legacy", *extra)
+
+
 def expect_valid(
-    failures: list[str], name: str, spec: Path, pointback: Path, *extra: str
+    failures: list[str],
+    name: str,
+    spec: Path,
+    pointback: Path,
+    *extra: str,
+    legacy: bool = False,
 ) -> None:
     if not spec.is_file() or not pointback.is_file():
         failures.append(f"{name}: fixture pair is incomplete")
         return
-    result = run(spec, pointback, *extra)
+    result = run_legacy(spec, pointback, *extra) if legacy else run(
+        spec, pointback, *extra
+    )
     if result.returncode != 0:
         failures.append(
             f"{name}: expected exit 0, got {result.returncode}; "
@@ -54,11 +100,14 @@ def expect_invalid(
     pointback: Path,
     diagnostic: str,
     *extra: str,
+    legacy: bool = False,
 ) -> None:
     if not spec.is_file() or not pointback.is_file():
         failures.append(f"{name}: fixture pair is incomplete")
         return
-    result = run(spec, pointback, *extra)
+    result = run_legacy(spec, pointback, *extra) if legacy else run(
+        spec, pointback, *extra
+    )
     if result.returncode != 1:
         failures.append(
             f"{name}: expected artifact-invalid exit 1, got "
@@ -79,6 +128,39 @@ def _zero_findings_pair() -> tuple[Path, Path]:
     return PASS / "zero-findings.spec.md", PASS / "zero-findings.point-back.md"
 
 
+# A decision report that is shape-valid since T-153: G10 now reads the
+# top-block axes (scene / density / template / regions / components) whenever
+# a report exists, so fixtures whose report content is irrelevant to the test
+# still have to declare them.
+_SHAPE_VALID_REPORT = (
+    "# decision report\n\n"
+    "```text\n"
+    "scene: ops list\n"
+    "density: console-tight\n"
+    "template: table shell with a status region\n"
+    "regions: main -> list table; status -> row state summary\n"
+    "components: row action -> Button (secondary); status -> Badge\n"
+    "```\n"
+)
+
+
+def _json_rule_ids(
+    result: subprocess.CompletedProcess[str],
+) -> set[str] | None:
+    """Return the JSON projection's rule-id set, or None when unparseable."""
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, list):
+        return None
+    return {
+        item.get("rule_id")
+        for item in payload
+        if isinstance(item, dict) and item.get("rule_id")
+    }
+
+
 def _g5_args(case_dir: Path) -> list[str]:
     preview = case_dir / "preview"
     report = case_dir / "decision-report.md"
@@ -97,6 +179,36 @@ def _write_text(path: Path, text: str) -> None:
     """Create parent dirs and write a UTF-8 file inside a temp run root."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+
+
+def _executable_example(base: Path, tmp: Path) -> tuple[Path, Path]:
+    """Copy a static example into owner containment and bind a real baseline.
+
+    Complete acceptance verifies a present baseline, so executable copies use
+    ``<project>/.scratch/run`` (the owner requires the run inside the project),
+    drop the stale state, and bind through prepare/confirm. The report's
+    current-binding references are re-pointed at the generated sha; scenario
+    artifacts otherwise stay verbatim.
+    """
+    project = Path(tmp) / "project"
+    run_dir = project / ".scratch" / "run"
+    shutil.copytree(base / "project", project)
+    shutil.copytree(base / "run", run_dir)
+    shutil.rmtree(run_dir / "design-baseline", ignore_errors=True)
+    _write_text(project / "src" / "theme.css", THEME_CSS)
+    design_baseline.prepare(project, run_dir)
+    design_baseline.confirm(project, run_dir, decision="accept")
+    state = json.loads(
+        (run_dir / "design-baseline" / "state.json").read_text(
+            encoding="utf-8"))
+    report = run_dir / "decision-report.md"
+    text = report.read_text(encoding="utf-8")
+    current = re.search(r"(?m)^design-baseline:.*?([0-9a-f]{64})", text)
+    if current is None:
+        raise AssertionError("fixture report has no design-baseline line")
+    _write_text(report, text.replace(
+        current.group(1), state["baseline"]["sha256"]))
+    return run_dir, project
 
 
 def _confirm_record(
@@ -306,19 +418,21 @@ def main() -> int:
     for spec in pass_specs:
         pointback = spec.with_name(spec.name.replace("spec.md", "point-back.md"))
         name = spec.name.replace(".spec.md", "").replace("spec", "default")
-        expect_valid(failures, f"pass/{name}", spec, pointback)
+        expect_valid(failures, f"pass/{name}", spec, pointback, legacy=True)
 
     expect_valid(
         failures,
         "pass/recirculate-mentions-pass",
         PASS / "zero-findings.spec.md",
         PASS / "recirculate-mentions-pass.point-back.md",
+        legacy=True,
     )
     expect_valid(
         failures,
         "showcase/direct",
         PACKAGE / "showcase" / "01-spec.md",
         PACKAGE / "showcase" / "03-point-back.md",
+        legacy=True,
     )
     expect_valid(
         failures,
@@ -329,6 +443,7 @@ def main() -> int:
         str(PACKAGE / "showcase" / "preview"),
         "--decision-report",
         str(PACKAGE / "showcase" / "preview" / "decision-report.md"),
+        legacy=True,
     )
 
     cases = [
@@ -442,7 +557,7 @@ def main() -> int:
         ),
     ]
     for name, spec, pointback, diagnostic in cases:
-        expect_invalid(failures, name, spec, pointback, diagnostic)
+        expect_invalid(failures, name, spec, pointback, diagnostic, legacy=True)
 
     missing = run(PASS / "zero-findings.spec.md", HERE / "__missing__.md")
     if missing.returncode != 2 or "RUN ERROR" not in missing.stdout:
@@ -535,7 +650,7 @@ def main() -> int:
             _write_text(
                 run_root / "point-back.md", _verdict_probe_pointback(verdict_section)
             )
-            result = run(verdict_spec, run_root / "point-back.md")
+            result = run_legacy(verdict_spec, run_root / "point-back.md")
             if result.returncode != 1 or diagnostic not in result.stdout:
                 failures.append(
                     f"{name}: expected exit 1 with {diagnostic!r}; "
@@ -554,7 +669,7 @@ def main() -> int:
             _write_text(
                 run_root / "point-back.md", _verdict_probe_pointback(verdict_section)
             )
-            result = run(verdict_spec, run_root / "point-back.md")
+            result = run_legacy(verdict_spec, run_root / "point-back.md")
             if result.returncode != 0 or "RUN OK" not in result.stdout:
                 failures.append(
                     f"{name}: expected exit 0 RUN OK; "
@@ -636,7 +751,9 @@ def main() -> int:
     # --- G5 conditional preview gate (matrix B) ---
     spec, pb = _zero_findings_pair()
 
-    expect_valid(failures, "pass/g5-no-preview-omit-flag", spec, pb)
+    expect_valid(
+        failures, "pass/g5-no-preview-omit-flag", spec, pb, legacy=True
+    )
     expect_valid(
         failures,
         "pass/g5-no-preview-empty-dir",
@@ -644,6 +761,7 @@ def main() -> int:
         pb,
         "--preview-dir",
         str(PASS / "g5-no-preview"),
+        legacy=True,
     )
 
     for name in (
@@ -653,7 +771,9 @@ def main() -> int:
         "g5-floor-fail-then-revised",
     ):
         case = PASS / name
-        expect_valid(failures, f"pass/{name}", spec, pb, *_g5_args(case))
+        expect_valid(
+            failures, f"pass/{name}", spec, pb, *_g5_args(case), legacy=True
+        )
 
     expect_invalid(
         failures,
@@ -662,6 +782,7 @@ def main() -> int:
         pb,
         "G5 preview",
         *_g5_args(FAIL / "g5-preview-without-confirm"),
+        legacy=True,
     )
     expect_invalid(
         failures,
@@ -670,6 +791,7 @@ def main() -> int:
         pb,
         "G5 preview",
         *_g5_args(FAIL / "g5-confirm-bad-report-ref"),
+        legacy=True,
     )
     expect_invalid(
         failures,
@@ -678,6 +800,7 @@ def main() -> int:
         pb,
         "G5 preview",
         *_g5_args(FAIL / "g5-only-aborted"),
+        legacy=True,
     )
     expect_invalid(
         failures,
@@ -686,6 +809,7 @@ def main() -> int:
         pb,
         "aborted",
         *_g5_args(FAIL / "g5-confirm-aborted-true"),
+        legacy=True,
     )
     expect_invalid(
         failures,
@@ -694,6 +818,7 @@ def main() -> int:
         pb,
         "G5 preview",
         *_g5_args(FAIL / "g5-confirm-false-only"),
+        legacy=True,
     )
     expect_invalid(
         failures,
@@ -702,6 +827,7 @@ def main() -> int:
         pb,
         "failed feedback floor",
         *_g5_args(FAIL / "g5-confirm-floor-fail"),
+        legacy=True,
     )
 
     # Durable decision entries are Preview occurrence signals, never G5
@@ -743,10 +869,11 @@ def main() -> int:
             "G5 preview",
             "--preview-dir",
             str(preview),
+            legacy=True,
         )
 
         _write_text(preview / "round-1.html", prototype_body.decode("utf-8"))
-        _write_text(run_root / "decision-report.md", "# decision report\n")
+        _write_text(run_root / "decision-report.md", _SHAPE_VALID_REPORT)
         _write_text(
             preview / "confirm-round-1.json",
             json.dumps(
@@ -761,6 +888,7 @@ def main() -> int:
             pb,
             "--preview-dir",
             str(preview),
+            legacy=True,
         )
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -773,24 +901,30 @@ def main() -> int:
             pb,
             "--preview-dir",
             str(preview),
+            legacy=True,
         )
 
     # --- G6 conditional evidence-binding gate (matrix) ---
     g6_spec, _ = _zero_findings_pair()
 
+    # Zero-evidence legacy report: valid only under the explicit --legacy
+    # opt-out. A bare CLI invocation (fail-closed default) must reject it —
+    # that default is pinned by the bare-invocation regression below.
     expect_valid(
         failures,
-        "pass/g6-no-evidence",
+        "legacy/g6-no-evidence",
         g6_spec,
-        PASS / "g6-no-evidence" / "point-back.md",
+        LEGACY / "g6-no-evidence" / "point-back.md",
+        legacy=True,
     )
     expect_valid(
         failures,
-        "pass/g6-no-evidence-omit-flag",
+        "legacy/g6-no-evidence-omit-flag",
         g6_spec,
-        PASS / "g6-no-evidence" / "point-back.md",
+        LEGACY / "g6-no-evidence" / "point-back.md",
         "--evidence-dir",
-        str(PASS / "g6-no-evidence" / "evidence"),
+        str(LEGACY / "g6-no-evidence" / "evidence"),
+        legacy=True,
     )
     for name in (
         "g6-evidence-bound",
@@ -800,8 +934,45 @@ def main() -> int:
     ):
         case = PASS / name
         expect_valid(
-            failures, f"pass/{name}", g6_spec, case / "point-back.md", *_g6_args(case)
+            failures, f"pass/{name}", g6_spec, case / "point-back.md",
+            *_g6_args(case), legacy=True,
         )
+
+    # G6 stays conditional on an evidence authority: a legacy or selective
+    # reading that names no --run-root / --evidence-dir must not turn every
+    # cited evidence/ artifact into an unavailable failure.
+    bound_case = PASS / "g6-evidence-bound"
+    expect_valid(
+        failures,
+        "g6-evidence-refs-without-authority/legacy",
+        g6_spec,
+        bound_case / "point-back.md",
+        legacy=True,
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        coverage_pb = Path(tmp) / "point-back.md"
+        _write_text(
+            coverage_pb,
+            (bound_case / "point-back.md").read_text(encoding="utf-8")
+            + "\n## Coverage statement\n\n"
+              "必审: primary path complete\n未审: none\n",
+        )
+        expect_valid(
+            failures,
+            "g6-evidence-refs-without-authority/selective",
+            g6_spec,
+            coverage_pb,
+            "--require-coverage",
+        )
+    # Complete acceptance keeps the fail-closed reading: with no evidence
+    # authority, the required evidence gate names the missing directory.
+    expect_invalid(
+        failures,
+        "g6-evidence-refs-without-authority/default",
+        g6_spec,
+        bound_case / "point-back.md",
+        "--evidence-dir is missing or not a directory",
+    )
 
     expect_invalid(
         failures,
@@ -810,6 +981,7 @@ def main() -> int:
         FAIL / "g6-dangling-ref" / "point-back.md",
         "G6 evidence",
         *_g6_args(FAIL / "g6-dangling-ref"),
+        legacy=True,
     )
     expect_invalid(
         failures,
@@ -818,6 +990,7 @@ def main() -> int:
         FAIL / "g6-missing-artifact" / "point-back.md",
         "G6 evidence",
         *_g6_args(FAIL / "g6-missing-artifact"),
+        legacy=True,
     )
     expect_invalid(
         failures,
@@ -826,6 +999,7 @@ def main() -> int:
         FAIL / "g6-unknown-criterion" / "point-back.md",
         "G6 evidence",
         *_g6_args(FAIL / "g6-unknown-criterion"),
+        legacy=True,
     )
     expect_invalid(
         failures,
@@ -834,6 +1008,7 @@ def main() -> int:
         FAIL / "g6-pass-without-valid-binding" / "point-back.md",
         "G6 evidence",
         *_g6_args(FAIL / "g6-pass-without-valid-binding"),
+        legacy=True,
     )
 
     # --- G6 capture-contract snapshot full shape (ADR-0018) ---
@@ -923,8 +1098,8 @@ def main() -> int:
             g6_pb = run_root / "point-back.md"
             _write_text(g6_pb, _g6_probe_pointback("evidence/L6.1.png"))
             args = ["--evidence-dir", str(evidence), "--run-root", str(run_root)]
-            result = run(g6_spec, g6_pb, *args)
-            json_result = run(g6_spec, g6_pb, "--format", "json", *args)
+            result = run_legacy(g6_spec, g6_pb, *args)
+            json_result = run_legacy(g6_spec, g6_pb, "--format", "json", *args)
             ok = (
                 result.returncode == 1
                 and message in result.stdout
@@ -947,7 +1122,7 @@ def main() -> int:
             evidence / "manifest.jsonl",
             "not-json\n[]\n",
         )
-        text_result = run(
+        text_result = run_legacy(
             manifest_spec,
             manifest_pb,
             "--evidence-dir",
@@ -955,7 +1130,7 @@ def main() -> int:
             "--run-root",
             str(run_root),
         )
-        json_result = run(
+        json_result = run_legacy(
             manifest_spec,
             manifest_pb,
             "--format",
@@ -1005,7 +1180,7 @@ def main() -> int:
                 _confirm_record(1, prototype_html_hash=h1), ensure_ascii=False, indent=2
             ),
         )
-        _write_text(run_root / "decision-report.md", "# decision report\n")
+        _write_text(run_root / "decision-report.md", _SHAPE_VALID_REPORT)
         expect_invalid(
             failures,
             "g5-stale-old-round-confirmed",
@@ -1016,6 +1191,7 @@ def main() -> int:
             str(preview),
             "--decision-report",
             str(run_root / "decision-report.md"),
+            legacy=True,
         )
 
     # A durable round-2 entry also makes round 2 current. It cannot let the
@@ -1059,7 +1235,7 @@ def main() -> int:
                 ensure_ascii=False,
             ),
         )
-        _write_text(run_root / "decision-report.md", "# decision report\n")
+        _write_text(run_root / "decision-report.md", _SHAPE_VALID_REPORT)
         expect_invalid(
             failures,
             "g5-decision-entry-makes-latest-round-current",
@@ -1070,6 +1246,7 @@ def main() -> int:
             str(preview),
             "--decision-report",
             str(run_root / "decision-report.md"),
+            legacy=True,
         )
 
     # prototype on disk no longer hashes to the recorded prototype_html_hash
@@ -1086,7 +1263,7 @@ def main() -> int:
                 indent=2,
             ),
         )
-        _write_text(run_root / "decision-report.md", "# decision report\n")
+        _write_text(run_root / "decision-report.md", _SHAPE_VALID_REPORT)
         expect_invalid(
             failures,
             "g5-prototype-hash-mismatch",
@@ -1097,6 +1274,7 @@ def main() -> int:
             str(preview),
             "--decision-report",
             str(run_root / "decision-report.md"),
+            legacy=True,
         )
 
     # A current, confirmed, hash-matching record still passes (hash happy path
@@ -1112,7 +1290,7 @@ def main() -> int:
                 _confirm_record(1, prototype_html_hash=h1), ensure_ascii=False, indent=2
             ),
         )
-        _write_text(run_root / "decision-report.md", "# decision report\n")
+        _write_text(run_root / "decision-report.md", _SHAPE_VALID_REPORT)
         expect_valid(
             failures,
             "g5-prototype-hash-match",
@@ -1122,6 +1300,7 @@ def main() -> int:
             str(preview),
             "--decision-report",
             str(run_root / "decision-report.md"),
+            legacy=True,
         )
 
     # CRLF working-tree bytes must match an LF-normalized confirm hash
@@ -1141,7 +1320,7 @@ def main() -> int:
                 indent=2,
             ),
         )
-        _write_text(run_root / "decision-report.md", "# decision report\n")
+        _write_text(run_root / "decision-report.md", _SHAPE_VALID_REPORT)
         expect_valid(
             failures,
             "g5-prototype-hash-crlf-normalized",
@@ -1151,6 +1330,7 @@ def main() -> int:
             str(preview),
             "--decision-report",
             str(run_root / "decision-report.md"),
+            legacy=True,
         )
 
     # --- G6 observed containment (issue 04): observed must not escape
@@ -1176,6 +1356,7 @@ def main() -> int:
             str(evidence),
             "--run-root",
             str(run_root),
+            legacy=True,
         )
 
     # --- M6: realpath defence against symlink escape. Mirror evidence/
@@ -1226,6 +1407,7 @@ def main() -> int:
                 str(evidence),
                 "--run-root",
                 str(run_root),
+                legacy=True,
             )
 
     # --- LOW-3: observed prefix check is case-insensitive. An uppercase
@@ -1261,6 +1443,7 @@ def main() -> int:
             str(evidence),
             "--run-root",
             str(run_root),
+            legacy=True,
         )
 
     # --- LOW-2: _prototype_target must keep prototype resolution inside
@@ -1296,7 +1479,7 @@ def main() -> int:
                 indent=2,
             ),
         )
-        _write_text(run_root / "decision-report.md", "# decision report\n")
+        _write_text(run_root / "decision-report.md", _SHAPE_VALID_REPORT)
         expect_invalid(
             failures,
             "g5-prototype-path-escapes-preview",
@@ -1307,6 +1490,7 @@ def main() -> int:
             str(preview),
             "--decision-report",
             str(run_root / "decision-report.md"),
+            legacy=True,
         )
 
     # --- ADR-0008 adapter floor self-check (bundled runtime) ---
@@ -1327,7 +1511,109 @@ def main() -> int:
     else:
         failures.append("adapter floor self-check: bundled server.py not found")
 
-    # --- Strict quality mode (opt-in require flags) ---
+    # --- Fail-closed CLI default (research note I1) ---
+    # A normal invocation with no strictness flag must behave as --strict,
+    # so a zero-evidence run fails closed; --legacy is the explicit full
+    # opt-out (a lone --require-* deliberately keeps only its own check).
+    default_spec, default_pb = _zero_findings_pair()
+    zero_evidence_pb = LEGACY / "g6-no-evidence" / "point-back.md"
+    default_zero = run(default_spec, zero_evidence_pb, "--format", "json")
+    strict_zero = run(
+        default_spec, zero_evidence_pb, "--strict", "--format", "json"
+    )
+    default_rules = _json_rule_ids(default_zero)
+    strict_rules = _json_rule_ids(strict_zero)
+    required_zero_rules = {
+        "G5.require_preview",
+        "G6.require_evidence_dir",
+        "G11.missing_coverage_block",
+    }
+    if default_zero.returncode != 1 or strict_zero.returncode != 1:
+        failures.append(
+            "default/zero-evidence: expected exit 1 from both the fail-closed "
+            f"default and --strict; bare={default_zero.returncode} "
+            f"strict={strict_zero.returncode}"
+        )
+    elif default_rules is None or strict_rules is None:
+        failures.append(
+            "default/zero-evidence: expected parseable JSON findings; "
+            f"bare={default_zero.stdout!r} strict={strict_zero.stdout!r}"
+        )
+    elif not required_zero_rules <= default_rules:
+        failures.append(
+            "default/zero-evidence: default must require preview, evidence, "
+            f"and coverage; missing {sorted(required_zero_rules - default_rules)}"
+        )
+    elif default_rules != strict_rules:
+        failures.append(
+            "default/zero-evidence: bare default error rule IDs must equal "
+            f"--strict; bare={sorted(default_rules)} "
+            f"strict={sorted(strict_rules)}"
+        )
+    else:
+        print("  ok    default zero-evidence run matches --strict rule IDs")
+
+    legacy_zero = run_legacy(default_spec, zero_evidence_pb)
+    if legacy_zero.returncode != 0 or "RUN OK" not in legacy_zero.stdout:
+        failures.append(
+            "legacy/zero-evidence: expected exit 0 RUN OK under the explicit "
+            f"--legacy opt-out, got {legacy_zero.returncode}; "
+            f"stdout={legacy_zero.stdout!r}"
+        )
+    else:
+        print("  ok    explicit --legacy accepts the zero-evidence run")
+
+    # The default is not a blanket reject: a run that satisfies all three
+    # obligations passes bare, exactly as it passed under --strict.
+    with tempfile.TemporaryDirectory() as tmp:
+        full_run, full_run_project = _executable_example(
+            PACKAGE / "examples" / "export-upgrade", Path(tmp))
+        full_args = (
+            "--preview-dir", str(full_run / "preview"),
+            "--decision-report", str(full_run / "decision-report.md"),
+            "--evidence-dir", str(full_run / "evidence"),
+            "--run-root", str(full_run),
+            "--contract-project", str(full_run_project),
+            "--contract-run", str(full_run),
+            "--shaping-dir", str(full_run / "shaping"),
+        )
+        full_default = run(full_run / "spec.md", full_run / "point-back.md",
+                           *full_args)
+        full_strict = run(full_run / "spec.md", full_run / "point-back.md",
+                          "--strict", *full_args)
+        if (
+            full_default.returncode != 0
+            or "RUN OK" not in full_default.stdout
+            or full_default.returncode != full_strict.returncode
+        ):
+            failures.append(
+                "default/full-run: a fully obligated run must pass bare and "
+                f"match --strict; bare={full_default.returncode} "
+                f"strict={full_strict.returncode} stdout={full_default.stdout!r}"
+            )
+        else:
+            print("  ok    bare default passes a fully obligated run")
+
+    # --legacy cannot silently downgrade an explicit strict request.
+    for conflicting in (
+        "--strict",
+        "--require-preview",
+        "--require-evidence",
+        "--require-coverage",
+    ):
+        clash = run_legacy(default_spec, zero_evidence_pb, conflicting)
+        if clash.returncode != 2 or "--legacy cannot be combined" not in (
+            clash.stdout + clash.stderr
+        ):
+            failures.append(
+                f"legacy/{conflicting}: expected usage exit 2, got "
+                f"{clash.returncode}; stdout={clash.stdout!r} "
+                f"stderr={clash.stderr!r}"
+            )
+        else:
+            print(f"  ok    --legacy rejects a conflicting {conflicting}")
+
+    # --- Per-gate strict flags (each engages only its own check) ---
     strict_spec, strict_pb = _zero_findings_pair()
     strict_no_preview = run(strict_spec, strict_pb, "--require-preview")
     if (
@@ -1379,13 +1665,15 @@ def main() -> int:
         print("  ok    strict --require-preview passes with confirmed preview")
 
     # --- Skeleton anti-forgery (ADR-0033 D12, issue #67) ---
-    # The unaudited skeleton (audited: false) passes non-strict validation
-    # (the pass-family glob above also covers pass/skeleton) but is
-    # rejected by --strict and the --require-* flags with the AUDIT.*
-    # finding — no new gate number. One fixture pair serves both modes:
-    # the pass fixture is byte-identical to the single module's generator
-    # output (lockstep check below pins that), and the same pair feeds the
-    # strict rejections — identical bytes, different verdicts.
+    # The unaudited skeleton (audited: false) is rejected by the fail-closed
+    # default and by --strict / --require-evidence / --require-coverage with
+    # the AUDIT.* finding — no new gate number. (--require-preview alone does
+    # not inspect that marker, but this fixture has no preview either, so it
+    # still fails G5.) It passes structurally under the explicit --legacy
+    # opt-out. One fixture pair serves every mode: the pass fixture
+    # is byte-identical to the single module's generator output (lockstep
+    # check below pins that), and the same pair feeds the rejections —
+    # identical bytes, different verdicts.
     if str(PACKAGE) not in sys.path:
         sys.path.insert(0, str(PACKAGE))
     from design_playbook.scripts.audit_preferences import (  # noqa: E402
@@ -1432,6 +1720,7 @@ def main() -> int:
         "pass/skeleton-explicit",
         PASS / "skeleton.spec.md",
         PASS / "skeleton.point-back.md",
+        legacy=True,
     )
 
     # --- Structured diagnostics (vNext ticket 02) ---
@@ -1491,8 +1780,8 @@ def main() -> int:
         ),
     ]
     for gate, spec, pointback, extra, prefix in structured_cases:
-        text_result = run(spec, pointback, *extra)
-        json_result = run(spec, pointback, "--format", "json", *extra)
+        text_result = run_legacy(spec, pointback, *extra)
+        json_result = run_legacy(spec, pointback, "--format", "json", *extra)
         if text_result.returncode != 1:
             failures.append(
                 f"structured/{gate}/text: expected exit 1, got "
@@ -1599,7 +1888,7 @@ def main() -> int:
         )
         pb = run_root / "point-back.md"
         _write_text(pb, _g6_probe_pointback("evidence/L6.1.png"))
-        warn_text = run(
+        warn_text = run_legacy(
             PASS / "zero-findings.spec.md",
             pb,
             "--evidence-dir",
@@ -1607,7 +1896,7 @@ def main() -> int:
             "--run-root",
             str(run_root),
         )
-        warn_json = run(
+        warn_json = run_legacy(
             PASS / "zero-findings.spec.md",
             pb,
             "--format",
@@ -1667,6 +1956,7 @@ def main() -> int:
         str(p2_run),
         "--shaping-dir",
         str(p2_run / "shaping"),
+        legacy=True,
     )
     expect_valid(
         failures,
@@ -1699,6 +1989,7 @@ def main() -> int:
             "G9 shaping",
             "--shaping-dir",
             str(bad_shaping),
+            legacy=True,
         )
 
     # G11 negative: vNext-shaped report without a Coverage statement block.
@@ -1716,7 +2007,292 @@ def main() -> int:
             p2_run / "spec.md",
             pb,
             "G11 coverage",
+            legacy=True,
         )
+
+    i2_example = PACKAGE / "examples" / "export-upgrade"
+    i2_complete_modes = (("default", ()), ("strict", ("--strict",)))
+    i2_structural_modes = (
+        ("legacy", ("--legacy",)),
+        ("selective", ("--require-evidence", "--require-coverage")),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        i2_root = Path(tmp)
+
+        def _example_copy(name: str) -> tuple[Path, Path]:
+            return _executable_example(i2_example, i2_root / name)
+
+        def _case_args(
+            run_dir: Path,
+            project_dir: Path,
+            flags: tuple[str, ...],
+            *,
+            rooted: bool = True,
+        ) -> list[str]:
+            args = [
+                "--preview-dir", str(run_dir / "preview"),
+                "--decision-report", str(run_dir / "decision-report.md"),
+                "--evidence-dir", str(run_dir / "evidence"),
+                "--contract-project", str(project_dir),
+                "--contract-run", str(run_dir),
+                "--shaping-dir", str(run_dir / "shaping"),
+            ]
+            if rooted:
+                args.extend(("--run-root", str(run_dir)))
+            return args + list(flags)
+
+        def _profile_probe(spec: Path, pb: Path, *extra: str) -> tuple[int, set[str]]:
+            result = run(spec, pb, "--format", "json", *extra)
+            return result.returncode, _json_rule_ids(result) or set()
+
+        valid_run, valid_project = _example_copy("valid")
+        for mode, flags in (*i2_complete_modes, *i2_structural_modes):
+            code, rules = _profile_probe(
+                valid_run / "spec.md", valid_run / "point-back.md",
+                *_case_args(valid_run, valid_project, flags),
+            )
+            if code != 0 or rules:
+                failures.append(
+                    f"i2/valid/{mode}: the complete sample must stay green; "
+                    f"got exit {code} rules={sorted(rules)}"
+                )
+            else:
+                print(f"  ok    i2/valid/{mode} passes with its run-profile")
+
+        def _profile_required(name: str, plan_text: str | None) -> None:
+            run_dir, project = _example_copy(name)
+            plan = run_dir / "plan.md"
+            if plan_text is None:
+                plan.unlink()
+            else:
+                plan.write_text(plan_text, encoding="utf-8")
+            for mode, flags in i2_complete_modes:
+                code, rules = _profile_probe(
+                    run_dir / "spec.md", run_dir / "point-back.md",
+                    *_case_args(run_dir, project, flags),
+                )
+                if code != 1 or "G12.run_profile" not in rules:
+                    failures.append(
+                        f"i2/{name}/{mode}: complete acceptance must reject a "
+                        "run without a valid run-profile (exit 1, "
+                        f"G12.run_profile); got exit {code} rules={sorted(rules)}"
+                    )
+                else:
+                    print(f"  ok    i2/{name}/{mode} requires the run-profile")
+            for mode, flags in i2_structural_modes:
+                code, rules = _profile_probe(
+                    run_dir / "spec.md", run_dir / "point-back.md",
+                    *_case_args(run_dir, project, flags),
+                )
+                if code != 0 or rules:
+                    failures.append(
+                        f"i2/{name}/{mode}: the structural reading must not "
+                        f"require a profile; got exit {code} rules={sorted(rules)}"
+                    )
+                else:
+                    print(f"  ok    i2/{name}/{mode} keeps the structural reading")
+
+        _profile_required("missing-plan", None)
+        _profile_required("empty-plan", "")
+        _profile_required("no-profile-block", "# plan\n\nno profile marker here\n")
+
+        adjacent_run, adjacent_project = _example_copy("adjacent")
+        for mode, flags in (*i2_complete_modes, *i2_structural_modes):
+            code, rules = _profile_probe(
+                adjacent_run / "spec.md", adjacent_run / "point-back.md",
+                *_case_args(adjacent_run, adjacent_project, flags, rooted=False),
+            )
+            if code != 0 or rules:
+                failures.append(
+                    f"i2/adjacent/{mode}: a valid plan next to the point-back "
+                    f"must be read without --run-root; got exit {code} "
+                    f"rules={sorted(rules)}"
+                )
+            else:
+                print(f"  ok    i2/adjacent/{mode} reads the neighbouring plan")
+
+        broken_run, broken_project = _example_copy("adjacent-broken")
+        broken_plan = (broken_run / "plan.md").read_text(encoding="utf-8")
+        (broken_run / "plan.md").write_text(
+            broken_plan.replace("run-profile: v1", "run-profile: v99", 1),
+            encoding="utf-8",
+        )
+        for mode, flags in (*i2_complete_modes, *i2_structural_modes):
+            code, rules = _profile_probe(
+                broken_run / "spec.md", broken_run / "point-back.md",
+                *_case_args(broken_run, broken_project, flags, rooted=False),
+            )
+            if code != 1 or "G12.run_profile" not in rules:
+                failures.append(
+                    f"i2/adjacent-broken/{mode}: an unsupported profile next to "
+                    "the point-back must be rejected in every mode; got "
+                    f"exit {code} rules={sorted(rules)}"
+                )
+            else:
+                print(f"  ok    i2/adjacent-broken/{mode} rejects the bad profile")
+
+        matrix_run, matrix_project = _example_copy("p3-matrix")
+        matrix_pb = matrix_run / "point-back.md"
+        matrix_text = matrix_pb.read_text(encoding="utf-8")
+        matrix_pb.write_text(
+            matrix_text[:matrix_text.index("采样矩阵:")]
+            + matrix_text[matrix_text.index("未审:", matrix_text.index("采样矩阵:")):],
+            encoding="utf-8",
+        )
+        for mode, flags in (("default", ()), ("legacy", ("--legacy",))):
+            code, rules = _profile_probe(
+                matrix_run / "spec.md", matrix_pb,
+                *_case_args(matrix_run, matrix_project, flags, rooted=False),
+            )
+            if code != 1 or "G11.matrix_required" not in rules:
+                failures.append(
+                    f"i2/p3-matrix/{mode}: the neighbouring P3 profile must "
+                    "engage the existing matrix obligation; got "
+                    f"exit {code} rules={sorted(rules)}"
+                )
+            else:
+                print(f"  ok    i2/p3-matrix/{mode} engages the P3 obligation")
+
+        g8_run, g8_project = _example_copy("g8-needs-root")
+        g8_craft = (g8_run / "craft-guard.md").read_text(encoding="utf-8")
+        (g8_run / "craft-guard.md").write_text(
+            "\n".join(line for line in g8_craft.splitlines()
+                      if not line.startswith("| PERF-01@2 ")) + "\n",
+            encoding="utf-8",
+        )
+        rooted_code, rooted_rules = _profile_probe(
+            g8_run / "spec.md", g8_run / "point-back.md",
+            *_case_args(g8_run, g8_project, ()),
+        )
+        unrooted_code, unrooted_rules = _profile_probe(
+            g8_run / "spec.md", g8_run / "point-back.md",
+            *_case_args(g8_run, g8_project, (), rooted=False),
+        )
+        if rooted_code != 1 or "G8.run_missing_row" not in rooted_rules:
+            failures.append(
+                "i2/g8-needs-root/rooted: an invalid craft-guard under "
+                f"--run-root must fail G8; got exit {rooted_code} "
+                f"rules={sorted(rooted_rules)}"
+            )
+        elif unrooted_code != 0 or unrooted_rules:
+            failures.append(
+                "i2/g8-needs-root/unrooted: without --run-root the run must "
+                f"not probe craft-guard; got exit {unrooted_code} "
+                f"rules={sorted(unrooted_rules)}"
+            )
+        else:
+            print("  ok    i2/g8-needs-root keeps the G8 boundary at --run-root")
+
+        fallback_run, fallback_project = _example_copy("no-fallback")
+        fallback_plan = (fallback_run / "plan.md").read_text(encoding="utf-8")
+        (fallback_run / "plan.md").unlink()
+        (fallback_run.parent / "plan.md").write_text(
+            fallback_plan, encoding="utf-8")
+        sibling = i2_root / "sibling"
+        sibling.mkdir()
+        (sibling / "plan.md").write_text(fallback_plan, encoding="utf-8")
+        code, rules = _profile_probe(
+            fallback_run / "spec.md", fallback_run / "point-back.md",
+            *_case_args(fallback_run, fallback_project, ("--strict",)),
+        )
+        if code != 1 or "G12.run_profile" not in rules:
+            failures.append(
+                "i2/no-fallback/strict: a run without its own plan.md must not "
+                f"borrow a neighbouring plan; got exit {code} "
+                f"rules={sorted(rules)}"
+            )
+        else:
+            print("  ok    i2/no-fallback/strict rejects the borrowed plan")
+
+        wins_run, wins_project = _example_copy("root-plan-wins")
+        wins_pb = wins_run / "point-back.md"
+        wins_text = wins_pb.read_text(encoding="utf-8")
+        wins_pb.write_text(
+            wins_text[:wins_text.index("采样矩阵:")]
+            + wins_text[wins_text.index("未审:", wins_text.index("采样矩阵:")):],
+            encoding="utf-8",
+        )
+        # The neighbouring plan declares a different valid tier, so the rule
+        # set names which of the two plans was read.
+        (wins_run.parent / "plan.md").write_text(
+            "<!-- run-profile: v1 -->\n```yaml\ntier: P2\n"
+            "confirmed_by: user + 2026-11-06T00:00:00Z\n```\n",
+            encoding="utf-8",
+        )
+        wins_code, wins_rules = _profile_probe(
+            wins_run / "spec.md", wins_pb,
+            *_case_args(wins_run, wins_project, ()),
+        )
+        if wins_code != 1 or wins_rules != {"G11.matrix_required"}:
+            failures.append(
+                "i2/root-plan-wins: --run-root/plan.md must govern over the "
+                "point-back's neighbouring plan; got exit "
+                f"{wins_code} rules={sorted(wins_rules)}"
+            )
+        else:
+            print("  ok    i2/root-plan-wins takes the root plan's tier")
+
+        cwd_run, cwd_project = _example_copy("cwd-stray")
+        (i2_root / "plan.md").write_text(
+            "<!-- run-profile: v99 -->\n```yaml\ntier: P9\n```\n",
+            encoding="utf-8",
+        )
+        stray = subprocess.run(
+            [sys.executable, str(VALIDATOR),
+             str(cwd_run / "spec.md"), str(cwd_run / "point-back.md"),
+             "--format", "json",
+             *_case_args(cwd_run, cwd_project, ())],
+            capture_output=True, text=True, encoding="utf-8",
+            cwd=str(i2_root),
+        )
+        code = stray.returncode
+        rules = _json_rule_ids(stray) or set()
+        if code != 0 or rules:
+            failures.append(
+                "i2/cwd-stray: a stray plan.md in the process cwd must not be "
+                f"read; got exit {code} rules={sorted(rules)}"
+            )
+        else:
+            print("  ok    i2/cwd-stray ignores the cwd plan")
+
+        g5_run, g5_project = _example_copy("g5-no-preview")
+        g5_probe = run(
+            g5_run / "spec.md", g5_run / "point-back.md", "--format", "json",
+            "--decision-report", str(g5_run / "decision-report.md"),
+            "--evidence-dir", str(g5_run / "evidence"),
+            "--contract-project", str(g5_project),
+            "--contract-run", str(g5_run),
+            "--shaping-dir", str(g5_run / "shaping"),
+        )
+        g5_code = g5_probe.returncode
+        g5_rules = _json_rule_ids(g5_probe) or set()
+        if (
+            g5_code != 1
+            or "G5.require_preview" not in g5_rules
+            or "G12.run_profile" in g5_rules
+        ):
+            failures.append(
+                "i2/g5-no-preview: the neighbouring plan must not bypass G5; "
+                f"got exit {g5_code} rules={sorted(g5_rules)}"
+            )
+        else:
+            print("  ok    i2/g5-no-preview keeps the G5 requirement")
+
+        io_run, io_project = _example_copy("unreadable-plan")
+        (io_run / "plan.md").write_bytes(b"\xff\xfe")
+        for mode, flags in (*i2_complete_modes, *i2_structural_modes):
+            result = run(
+                io_run / "spec.md", io_run / "point-back.md", "--format", "json",
+                *_case_args(io_run, io_project, flags),
+            )
+            if result.returncode != 2 or "USAGE.io_error" not in result.stdout:
+                failures.append(
+                    f"i2/unreadable-plan/{mode}: a plan read failure must stay "
+                    f"an operational exit 2; got {result.returncode} "
+                    f"{result.stdout!r}"
+                )
+            else:
+                print(f"  ok    i2/unreadable-plan/{mode} stays an I/O exit 2")
 
     # --- ADR-0008 frontend floor JS intercept (playwright) ---
     # CI has no playwright (see ci.yml: browser suites stay local/release).

@@ -8,7 +8,9 @@ Issue #37 exit criteria: these hang off the existing CI unit-test step
 """
 from __future__ import annotations
 
+import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -39,6 +41,56 @@ P3_STATE = json.loads(
 SHA = "a" * 64
 OTHER_SHA = "b" * 64
 
+_BASELINE_OWNER_PATH = (
+    PKG / "skills" / "design-baseline" / "scripts" / "design_baseline.py")
+_BASELINE_SPEC = importlib.util.spec_from_file_location(
+    "design_baseline_s2", _BASELINE_OWNER_PATH)
+if _BASELINE_SPEC is None or _BASELINE_SPEC.loader is None:
+    raise RuntimeError(f"cannot load baseline owner: {_BASELINE_OWNER_PATH}")
+design_baseline = importlib.util.module_from_spec(_BASELINE_SPEC)
+_BASELINE_SPEC.loader.exec_module(design_baseline)
+
+# Full-chain executable fixtures need first-party source for a real baseline
+# binding; the static export-upgrade project ships none.
+THEME_CSS = """:root {
+  --color-background: #ffffff;
+  --color-surface: #f7f8fa;
+  --color-text: #1a1a1a;
+  --color-primary: #2457d6;
+}
+body { font-family: Inter, system-ui, sans-serif; }
+"""
+
+
+def _prepare_executable(tmp: Path) -> tuple[Path, Path]:
+    """Copy the export-upgrade scenario into owner containment and bind a baseline.
+
+    Complete acceptance verifies a present baseline, so the executable copy
+    must live at ``<project>/.scratch/run`` (run inside project) with a real
+    prepare/confirm binding instead of the static sibling run's stale state.
+    Scenario artifacts stay verbatim; only the report's current-binding sha
+    references are re-pointed at the generated baseline.
+    """
+
+    project = tmp / "project"
+    run = project / ".scratch" / "run"
+    shutil.copytree(P3_BASE / "project", project)
+    shutil.copytree(P3_RUN, run)
+    shutil.rmtree(run / "design-baseline", ignore_errors=True)
+    _write(project / "src" / "theme.css", THEME_CSS)
+    design_baseline.prepare(project, run)
+    design_baseline.confirm(project, run, decision="accept")
+    state = json.loads(
+        (run / "design-baseline" / "state.json").read_text(encoding="utf-8"))
+    report = run / "decision-report.md"
+    text = report.read_text(encoding="utf-8")
+    current = re.search(r"(?m)^design-baseline:.*?([0-9a-f]{64})", text)
+    if current is None:
+        raise AssertionError("fixture report has no design-baseline line")
+    _write(report, text.replace(
+        current.group(1), state["baseline"]["sha256"]))
+    return run, project
+
 
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -46,7 +98,21 @@ def _write(path: Path, text: str) -> None:
 
 
 def _rules(report: str, **kwargs) -> set[str]:
-    return {f.rule_id for f in check_g10(report, **kwargs)}
+    return {f.rule_id for f in check_g10(TOP_BLOCK + report, **kwargs)}
+
+
+# T-153: G10 reads the verbatim top block whenever a report exists. These
+# cases judge the DD-entry rules, so a shape-valid top block is a constant
+# prefix rather than a per-case concern.
+TOP_BLOCK = """```text
+scene: s2 fixture
+density: console-tight
+template: table shell
+regions: main -> list table
+components: row action -> Button (secondary)
+```
+
+"""
 
 
 R_BLOCK = """## DD-0001 — trigger
@@ -185,9 +251,24 @@ class DDEntryParseTests(unittest.TestCase):
         self.assertEqual(entry.supersedes_ref, "")
 
     def test_report_without_entries_is_ignored(self) -> None:
-        text = "# Decision report\n\n```text\nscene: x\n```\n"
+        text = "# Decision report\n\n" + TOP_BLOCK + "No DD entries.\n"
         self.assertEqual(parse_dd_entries(text), [])
         self.assertEqual(check_g10(text), [])
+
+    def test_record_only_precheck_preserves_record_tier(self) -> None:
+        precheck = """```text
+precheck:
+  brief-fit: pass — 对应已声明的导出入口
+  information-order: at-risk — 行选择的比较尚待补充
+  action-completeness: pass — 已声明失败恢复动作
+  product-specificity: at-risk — 与其他列表构图接近
+  visual-restraint: not-applicable — 本次点修未改变视觉强调
+```
+
+"""
+        text = TOP_BLOCK + precheck + _report(R_BLOCK)
+        self.assertEqual(check_g10(text), [])
+        self.assertEqual(parse_dd_entries(text)[0].tier, "record")
 
     def test_folded_flow_map_items_parse_like_single_line(self) -> None:
         # Issue #44: a `- {…}` item may fold onto following lines while its
@@ -266,7 +347,7 @@ class DDEntryParseTests(unittest.TestCase):
             "summary: fixed name plus stamp, deviations: none, assets: []}\n",
             "summary: fixed name plus stamp, deviations: none, assets: []\n",
         )
-        findings = check_g10(_report(broken))
+        findings = check_g10(TOP_BLOCK + _report(broken))
         rule_ids = [f.rule_id for f in findings]
         self.assertIn("G10.fold_unterminated", rule_ids)
         self.assertTrue(
@@ -631,20 +712,22 @@ class RunProfileSignalTests(unittest.TestCase):
 class FixtureWalkthroughTests(unittest.TestCase):
     """Issue #37: the fixture run demonstrates the whole E-tier arc."""
 
-    def _validate(self, *extra: str) -> subprocess.CompletedProcess[str]:
+    def _validate(
+        self, run: Path, project: Path, *extra: str
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [
                 sys.executable,
                 str(PKG / "scripts" / "validate_run.py"),
-                str(P3_RUN / "spec.md"),
-                str(P3_RUN / "point-back.md"),
-                "--preview-dir", str(P3_RUN / "preview"),
-                "--decision-report", str(P3_RUN / "decision-report.md"),
-                "--evidence-dir", str(P3_RUN / "evidence"),
-                "--run-root", str(P3_RUN),
-                "--contract-project", str(P3_BASE / "project"),
-                "--contract-run", str(P3_RUN),
-                "--shaping-dir", str(P3_RUN / "shaping"),
+                str(run / "spec.md"),
+                str(run / "point-back.md"),
+                "--preview-dir", str(run / "preview"),
+                "--decision-report", str(run / "decision-report.md"),
+                "--evidence-dir", str(run / "evidence"),
+                "--run-root", str(run),
+                "--contract-project", str(project),
+                "--contract-run", str(run),
+                "--shaping-dir", str(run / "shaping"),
                 *extra,
             ],
             capture_output=True, text=True, check=False,
@@ -652,14 +735,18 @@ class FixtureWalkthroughTests(unittest.TestCase):
         )
 
     def test_full_p3_chain_reaches_pass_with_preview(self) -> None:
-        result = self._validate()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("RUN OK", result.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            run, project = _prepare_executable(Path(tmp))
+            result = self._validate(run, project)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("RUN OK", result.stdout)
 
     def test_strict_mode_passes(self) -> None:
         # preview occurred on this fixture, so --require-preview can fire
-        result = self._validate("--strict")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            run, project = _prepare_executable(Path(tmp))
+            result = self._validate(run, project, "--strict")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_g10_breaks_when_decision_id_link_drifts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -701,7 +788,9 @@ class FixtureWalkthroughTests(unittest.TestCase):
 
     def test_p2_fixture_chain_with_dd_blocks(self) -> None:
         # S2 extends the S1 P2 fixture in place: R/C entries pass G10 with
-        # discovery via --run-root (no explicit --decision-report needed)
+        # discovery via --run-root (no explicit --decision-report needed).
+        # The fixture has no preview transaction, so the fail-closed default
+        # would fail G5 for an unrelated reason; pin evidence + coverage.
         result = subprocess.run(
             [sys.executable,
              str(PKG / "scripts" / "validate_run.py"),
@@ -710,7 +799,8 @@ class FixtureWalkthroughTests(unittest.TestCase):
              "--run-root", str(P2_RUN),
              "--contract-project", str(P2_RUN.parent / "project"),
              "--contract-run", str(P2_RUN),
-             "--shaping-dir", str(P2_RUN / "shaping")],
+             "--shaping-dir", str(P2_RUN / "shaping"),
+             "--require-evidence", "--require-coverage"],
             capture_output=True, text=True, check=False,
             encoding="utf-8", errors="replace",
         )
