@@ -8159,12 +8159,15 @@ class FailureExplanationJourneyTest(unittest.TestCase):
         alpha = self.projects["Alpha"]
         with self.page.expect_response(
             lambda r: f"/projects/{alpha}/actions/proposals/" in r.url and r.url.endswith("/reject"),
-            timeout=30000,
+            timeout=10000,
         ) as rejected:
             self.page.locator(".reject-button").click()
             expect(self.page.locator("#proposals-undo")).to_be_visible()
             row_action(self._row("Beta"), "proposals").click()
             expect(error).to_contain_text("beta-reject-failed")
+            # A second reject flushes the pending Alpha reject while Beta is the
+            # current proposals panel: this is the project-binding seam.
+            self.page.locator(".reject-button").click()
         self.assertEqual(rejected.value.status, 200)
         self._settle()
         expect(self.page.locator("#workspace-title")).to_have_text("Beta")
