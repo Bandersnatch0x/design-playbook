@@ -557,10 +557,10 @@ function invalidatePanel(panel) {
   PANEL_EPOCH.set(panel, panelEpoch(panel) + 1);
 }
 
-function beginPanelRead(family, panel, scope) {
+function beginPanelRead(family, panel, scope, currentScope = () => liveReadScope(family)) {
   const seq = (PANEL_READ_SEQ.get(family) || 0) + 1;
   PANEL_READ_SEQ.set(family, seq);
-  return { family, seq, epoch: panelEpoch(panel), panel, scope };
+  return { family, seq, epoch: panelEpoch(panel), panel, scope, currentScope };
 }
 
 function readScope(project, detailId) {
@@ -660,9 +660,107 @@ function panelReadIsCurrent(token) {
   }
   if ((PANEL_READ_SEQ.get(token.family) || 0) !== token.seq) return false;
   if (panelEpoch(token.panel) !== token.epoch) return false;
-  const live = liveReadScope(token.family);
+  const live = token.currentScope();
   return live !== null && sameReadScope(token.scope, live);
 }
+
+// 失败记录只活在本页：归属决定替换与清除，导航的既有 token 决定结果是否有效。
+const failureNotes = (() => {
+  const records = new Map();
+  const surfaces = new Map([
+    [elements.listError, () => null],
+    [elements.assetsError, () => state.assetsProject],
+    [elements.documentError, () => state.documentProject],
+    [elements.tokensError, () => state.tokensProject],
+    [elements.proposalsError, () => state.proposalsProject],
+    [elements.canvasError, () => state.canvasProject],
+    [elements.contextError, () => state.canvasProject],
+    [elements.workError, () => state.workProject],
+    [elements.ownerError, () => state.ownerProject],
+    [elements.lifeError, () => state.lifeProject],
+    [elements.settingsError, () => null],
+  ]);
+  let serial = 0;
+
+  function render(element) {
+    const projectId = readScope(surfaces.get(element)()).projectId;
+    const panel = element.closest(".panel");
+    const latest = [...records.values()].filter(record =>
+      record.element.closest(".panel") === panel &&
+      (element === elements.listError || record.projectId === projectId)
+    ).sort((left, right) => right.serial - left.serial)[0];
+    const visible = !state.sessionFailed && latest && latest.element === element;
+    element.textContent = visible ? latest.text : "";
+    element.hidden = !visible;
+  }
+
+  function refresh() {
+    for (const element of surfaces.keys()) render(element);
+  }
+
+  function begin(element, operation, project = surfaces.get(element)()) {
+    const scope = readScope(project);
+    const token = beginPanelRead(
+      `failure:${element.id}:${scope.projectId || ""}:${operation}`,
+      element.closest(".panel"), scope,
+      () => readScope(element === elements.listError ? project : surfaces.get(element)())
+    );
+    return { element, operation, projectId: scope.projectId, token,
+      key: JSON.stringify([element.id, scope.projectId, operation]) };
+  }
+
+  function valid(note) {
+    return !state.sessionFailed && panelReadIsCurrent(note.token);
+  }
+
+  function show(note, error, action, text) {
+    if (!valid(note)) return;
+    records.set(note.key, { ...note, text: text ?? describeFailure(error, action),
+      serial: ++serial });
+    refresh();
+  }
+
+  function clear(note) {
+    if (!valid(note)) return;
+    records.delete(note.key);
+    refresh();
+  }
+
+  function dismiss(panel) {
+    for (const [key, record] of records) {
+      if (record.element.closest(".panel") !== panel) continue;
+      if (record.projectId === readScope(surfaces.get(record.element)()).projectId) {
+        records.delete(key);
+      }
+    }
+    refresh();
+  }
+
+  function forgetProject(projectId) {
+    for (const [key, record] of records) {
+      if (record.projectId === projectId) records.delete(key);
+    }
+    for (const element of surfaces.keys()) {
+      const prefix = `failure:${element.id}:${projectId}:`;
+      for (const [family, seq] of PANEL_READ_SEQ) {
+        if (family.startsWith(prefix)) PANEL_READ_SEQ.set(family, seq + 1);
+      }
+    }
+    refresh();
+  }
+
+  function clearNavigation() {
+    clear(begin(elements.listError, "navigation-blocked"));
+    clear(begin(elements.listError, "draft-leave"));
+  }
+
+  function reset() {
+    records.clear();
+    refresh();
+  }
+
+  return { begin, show, clear, clearNavigation, refresh, dismiss, forgetProject, reset };
+})();
 
 function focusIntoPanel(target) {
   const trigger = document.activeElement;
@@ -692,6 +790,7 @@ function focusIntoPanel(target) {
     }
     sibling.hidden = true;
   }
+  failureNotes.refresh();
   syncWorkspaceHome();
   target.setAttribute("tabindex", "-1");
   target.focus();
@@ -710,6 +809,7 @@ function restorePanelTrigger() {
     state.suspendedPanels.delete(parent);
     parent.hidden = false;
   }
+  failureNotes.refresh();
   syncWorkspaceHome();
   if (!trigger.closest("[hidden]")) trigger.focus();
 }
@@ -733,6 +833,7 @@ function failSession(message) {
   // 终态：旧 token 作废，迟到的项目列表或写入结果不能重开认证界面。
   state.sessionFailed = true;
   state.token = null;
+  failureNotes.reset();
   navigationEpoch += 1;
   // 已排程的拒绝属于死掉的会话；已发出的请求仍可真实完成，但这里不再
   // 制造新的写入。
@@ -1166,6 +1267,7 @@ function refreshProjectList() {
 }
 
 async function deleteProjectData(project) {
+  const failure = failureNotes.begin(elements.listError, "deleteProjectData", project);
   const confirmed = await askConfirm(
     `永久删除「${project.name}」的工作台数据？
 
@@ -1187,12 +1289,12 @@ async function deleteProjectData(project) {
       }
     );
     announce("工作台项目数据已删除，本地文件未改动。");
+    failureNotes.forgetProject(project.projectId);
     await loadProjects();
   } catch (error) {
     if (handleSessionFailure(error, { global: true })) return;
     if (state.sessionFailed) return;
-    elements.listError.hidden = false;
-    elements.listError.textContent = describeFailure(error, "删除项目数据");
+    failureNotes.show(failure, error, "删除项目数据");
   }
 }
 
@@ -1264,6 +1366,7 @@ let navigationEpoch = 0;
 let projectOpenSeq = 0;
 
 async function loadProjects({ isCurrent = null, saveDraft = true } = {}) {
+  const failure = failureNotes.begin(elements.listError, "project-overview");
   const seq = (projectsLoadSeq += 1);
   const navigationAtStart = navigationEpoch;
   try {
@@ -1272,6 +1375,7 @@ async function loadProjects({ isCurrent = null, saveDraft = true } = {}) {
     if (navigationAtStart !== navigationEpoch) return false;
     if (state.sessionFailed) return false;
     if (isCurrent && !isCurrent()) return false;
+    failureNotes.clear(failure);
     await applyProjectOverview(payload, { readToken: seq, saveDraft });
     projectsLoaded = true;
     // 读取被接纳不等于导航已收敛：未保存草稿仍可以阻塞导航。
@@ -1282,8 +1386,7 @@ async function loadProjects({ isCurrent = null, saveDraft = true } = {}) {
     if (seq !== projectsLoadSeq) return false;
     if (navigationAtStart !== navigationEpoch) return false;
     if (isCurrent && !isCurrent()) return false;
-    elements.listError.hidden = false;
-    elements.listError.textContent = describeFailure(error, "读取项目列表");
+    failureNotes.show(failure, error, "读取项目列表");
     return false;
   }
 }
@@ -1301,6 +1404,7 @@ async function probeFolder(path, excludeProjectId) {
 }
 
 async function onProbe(event) {
+  const failure = failureNotes.begin(elements.listError, "onProbe");
   event.preventDefault();
   elements.probeButton.disabled = true;
   try {
@@ -1308,6 +1412,7 @@ async function onProbe(event) {
     // 探活成功也可能晚于会话终态：终态页面没有登记入口，迟到的成功不得
     // 重开 candidate 或把焦点从会话说明上挪走。
     if (state.sessionFailed) return;
+    failureNotes.clear(failure);
     state.candidate = payload.candidate;
     elements.candidatePath.textContent = payload.candidate.canonicalPath;
     elements.candidateIdentity.textContent = payload.candidate.directoryIdentity;
@@ -1320,8 +1425,7 @@ async function onProbe(event) {
     if (handleSessionFailure(error, { global: true })) return;
     if (state.sessionFailed) return;
     resetCandidate();
-    elements.listError.hidden = false;
-    elements.listError.textContent = describeFailure(error, "检查目录");
+    failureNotes.show(failure, error, "检查目录");
     announce(elements.listError.textContent);
   } finally {
     elements.probeButton.disabled = false;
@@ -1329,6 +1433,7 @@ async function onProbe(event) {
 }
 
 async function onRegister(event) {
+  const failure = failureNotes.begin(elements.listError, "onRegister");
   event.preventDefault();
   if (!state.candidate) return;
   // Disabling the focused submit button and hiding the candidate both move
@@ -1350,6 +1455,7 @@ async function onRegister(event) {
         }),
       },
     });
+    failureNotes.clear(failure);
     resetCandidate();
     elements.projectPath.value = "";
     await loadProjects();
@@ -1358,8 +1464,7 @@ async function onRegister(event) {
   } catch (error) {
     if (handleSessionFailure(error, { global: true })) return;
     if (state.sessionFailed) return;
-    elements.listError.hidden = false;
-    elements.listError.textContent = describeFailure(error, "登记项目");
+    failureNotes.show(failure, error, "登记项目");
     announce(elements.listError.textContent);
   } finally {
     elements.registerButton.disabled = false;
@@ -1460,20 +1565,16 @@ function clearProjectPayloads() {
   elements.assetDetail.hidden = true;
   // 新项目的读取尚未开始：空状态说明会在读取成功后才成立。
   elements.assetsEmpty.hidden = true;
-  elements.assetsError.hidden = true;
   elements.assetPreviewFrame.hidden = true;
   elements.assetPreviewFrame.removeAttribute("src");
   elements.assetPreviewNote.textContent = "";
   elements.workList.textContent = "";
-  elements.workError.hidden = true;
   renderWorkDetail(null);
   renderContext(null);
   renderWorkContextNote();
   if (canvasHasUnsavedEdits()) return;
   // 上下文输入和它的错误属于旧项目的画布，不能留给新项目的面板。
   elements.contextFiles.value = "";
-  elements.contextError.hidden = true;
-  elements.contextError.textContent = "";
   elements.canvasName.value = "";
   state.canvases = [];
   state.canvasProject = null;
@@ -1485,8 +1586,6 @@ function clearProjectPayloads() {
   state.canvasInstances = new Map();
   state.canvasView = { scale: 1, x: 0, y: 0 };
   state.snapshots = [];
-  elements.canvasError.hidden = true;
-  elements.canvasError.textContent = "";
   clearCanvasView();
   setCanvasSaveState("idle");
 }
@@ -1548,8 +1647,7 @@ function refuseDraftLeave(reason, label, surface) {
       ? `项目当前不可写，画布编辑仍在内存中，未${label}。`
       : `画布编辑未保存，未${label}。`;
   const target = surface === "canvas" ? elements.canvasError : elements.listError;
-  target.hidden = false;
-  target.textContent = text;
+  failureNotes.show(failureNotes.begin(target, "draft-leave"), null, null, text);
   announce(text);
 }
 
@@ -1650,6 +1748,7 @@ async function setCurrentProject(project) {
   // 打开不推进序号，也不会留下无人结算的挂起命令。
   const openSeq = changed ? (projectOpenSeq += 1) : null;
   const navigationAtStart = navigationEpoch;
+  const failure = failureNotes.begin(elements.listError, "project-open");
   try {
     const response = await api(ROUTES.projectAction(project.projectId, "open"), {
       method: "POST",
@@ -1719,6 +1818,8 @@ async function setCurrentProject(project) {
     const current = state.projects.find(
       (item) => item.projectId === state.currentProjectId
     );
+    failureNotes.clear(failure);
+    failureNotes.clear(failureNotes.begin(elements.listError, "project-overview"));
     announce(`当前项目已切换到 ${current ? current.name : project.name}。`);
     return true;
   } catch (error) {
@@ -1729,8 +1830,7 @@ async function setCurrentProject(project) {
     if (openSeq !== null && openSeq !== projectOpenSeq) return false;
     if (discardConfirmed) resolveCanvasDiscard({ restore: true });
     if (error.code === "conflict") await loadProjects();
-    elements.listError.hidden = false;
-    elements.listError.textContent = describeFailure(error, "切换项目");
+    failureNotes.show(failure, error, "切换项目");
     return false;
   }
 }
@@ -1748,7 +1848,8 @@ function commitProjectNavigation(projectId) {
     navigationEpoch += 1;
     closeProjectPanels();
   }
-  elements.listError.hidden = true;
+  failureNotes.clearNavigation();
+  failureNotes.refresh();
   return true;
 }
 
@@ -1766,13 +1867,14 @@ function showNavigationBlocked(serverProjectId) {
     : writable
       ? "请用画布面板的重试保存草稿，或明确丢弃编辑后重新读取当前项目。"
       : "请明确丢弃编辑后重新读取当前项目。";
-  elements.listError.hidden = false;
-  elements.listError.textContent =
+  failureNotes.show(
+    failureNotes.begin(elements.listError, "navigation-blocked"), null, null,
     `服务端当前项目${server ? `已变为「${server.name}」` : "已被清除"}，` +
     "本页与服务端尚未收敛。" +
     `「${draftName}」的画布草稿` +
     (writable ? "尚未保存" : "因该项目当前不可写而无法保存") +
-    "；" + nextStep;
+    "；" + nextStep
+  );
 }
 
 // R1/R2：列表读取与显式打开都经过这个过渡。有草稿时先尝试可写的原项目；
@@ -1791,7 +1893,7 @@ async function applyProjectOverview(
   let converged = true;
   if (serverCurrent === state.currentProjectId) {
     state.navigationBlocked = false;
-    elements.listError.hidden = true;
+    failureNotes.clearNavigation();
   } else if (!(state.canvasProject && canvasHasUnsavedEdits())) {
     converged = commitProjectNavigation(serverCurrent);
   } else if (state.navigationBlocked || !saveDraft) {
@@ -1839,6 +1941,7 @@ async function openForProject(project, open) {
 }
 
 async function renameProject(project) {
+  const failure = failureNotes.begin(elements.listError, "renameProject", project);
   const name = await askText("新的项目名称", project.name);
   if (name === null) return;
   try {
@@ -1853,18 +1956,19 @@ async function renameProject(project) {
         ),
       },
     });
+    failureNotes.clear(failure);
     await loadProjects();
     announce("项目已重命名。");
   } catch (error) {
     if (error.code === "conflict") await loadProjects();
     if (handleSessionFailure(error, { global: true })) return;
     if (state.sessionFailed) return;
-    elements.listError.hidden = false;
-    elements.listError.textContent = describeFailure(error, "重命名");
+    failureNotes.show(failure, error, "重命名");
   }
 }
 
 async function editGrants(project) {
+  const failure = failureNotes.begin(elements.listError, "editGrants", project);
   const answer = await askText(
     "授权范围（逗号分隔，读取 read 始终保留）：\nread, write, execute, model-send",
     project.grantScopes.join(", ")
@@ -1886,18 +1990,19 @@ async function editGrants(project) {
         ),
       },
     });
+    failureNotes.clear(failure);
     await loadProjects();
     announce("授权范围已更新。");
   } catch (error) {
     if (error.code === "conflict") await loadProjects();
     if (handleSessionFailure(error, { global: true })) return;
     if (state.sessionFailed) return;
-    elements.listError.hidden = false;
-    elements.listError.textContent = describeFailure(error, "更新授权");
+    failureNotes.show(failure, error, "更新授权");
   }
 }
 
 async function rebindProject(project) {
+  const failure = failureNotes.begin(elements.listError, "rebindProject", project);
   const path = await askText(
     "该项目当前不可达。请输入重新绑定的绝对目录（不会自动匹配同名目录）：",
     project.canonicalPath
@@ -1934,18 +2039,19 @@ async function rebindProject(project) {
         ),
       },
     });
+    failureNotes.clear(failure);
     await loadProjects();
     announce("项目已重新绑定。");
   } catch (error) {
     if (error.code === "conflict") await loadProjects();
     if (handleSessionFailure(error, { global: true })) return;
     if (state.sessionFailed) return;
-    elements.listError.hidden = false;
-    elements.listError.textContent = describeFailure(error, "重新绑定");
+    failureNotes.show(failure, error, "重新绑定");
   }
 }
 
 async function removeProject(project) {
+  const failure = failureNotes.begin(elements.listError, "removeProject", project);
   const confirmed = await askConfirm(
     `移除项目登记「${project.name}」？\n\n` +
       "只解除工作台登记与目录授权，不会删除本地源文件。"
@@ -1962,14 +2068,14 @@ async function removeProject(project) {
         ),
       },
     });
+    failureNotes.clear(failure);
     await loadProjects();
     announce("项目登记已移除，本地文件未改动。");
   } catch (error) {
     if (error.code === "conflict") await loadProjects();
     if (handleSessionFailure(error, { global: true })) return;
     if (state.sessionFailed) return;
-    elements.listError.hidden = false;
-    elements.listError.textContent = describeFailure(error, "移除项目");
+    failureNotes.show(failure, error, "移除项目");
   }
 }
 
@@ -1998,13 +2104,13 @@ async function openProposals(project) {
   elements.proposalItems.textContent = "";
   elements.proposalsPanel.hidden = false;
   elements.proposalsEmpty.hidden = true;
-  elements.proposalsError.hidden = true;
   await loadProposals();
   if (state.proposalsProject !== project) return;
   focusIntoPanel(elements.proposalsHeading);
 }
 
 async function loadProposals() {
+  const failure = failureNotes.begin(elements.proposalsError, "loadProposals");
   const project = state.proposalsProject;
   if (!project) return;
   const scope = readScope(project);
@@ -2024,13 +2130,12 @@ async function loadProposals() {
     if (!panelReadIsCurrent(token)) return;
     state.proposals = proposals;
     state.details = details;
-    elements.proposalsError.hidden = true;
+    failureNotes.clear(failure);
     renderProposals();
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    elements.proposalsError.hidden = false;
-    elements.proposalsError.textContent = describeFailure(error, "读取提案");
+    failureNotes.show(failure, error, "读取提案");
   }
 }
 
@@ -2134,6 +2239,7 @@ async function proposalVerb(proposal, verb, extra, project = state.proposalsProj
 }
 
 async function applyProposal(proposal) {
+  const failure = failureNotes.begin(elements.proposalsError, "applyProposal");
   const project = state.proposalsProject;
   if (!project) return;
   const confirmed = await askConfirm(
@@ -2149,6 +2255,7 @@ async function applyProposal(proposal) {
     const outcome = await proposalVerb(proposal, "apply", {
       digest: proposal.digest,
     }, project);
+    failureNotes.clear(failure);
     announce(
       outcome.result.status === "applied"
         ? "提案已应用，结果 hash 已记录。"
@@ -2162,8 +2269,7 @@ async function applyProposal(proposal) {
         "写入途中失败：已标记为需要恢复，新的写入被阻止。请选择恢复回滚或恢复完成。"
       );
     } else {
-      elements.proposalsError.hidden = false;
-      elements.proposalsError.textContent = describeFailure(error, "应用提案");
+      failureNotes.show(failure, error, "应用提案");
       announce(elements.proposalsError.textContent);
     }
   }
@@ -2174,16 +2280,17 @@ const REJECT_DELAY_MS = 5000;
 let pendingReject = null;
 
 async function sendReject(project, proposal) {
+  const failure = failureNotes.begin(elements.proposalsError, "sendReject", project);
   // 终态之后即使计时器或旧引用触发，也不再发新的写入。
   if (!sessionUsable()) return;
   try {
     await proposalVerb(proposal, "reject", undefined, project);
+    failureNotes.clear(failure);
     announce("提案已拒绝。");
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (state.proposalsProject !== project) return;
-    elements.proposalsError.hidden = false;
-    elements.proposalsError.textContent = describeFailure(error, "拒绝提案");
+    failureNotes.show(failure, error, "拒绝提案");
   }
   if (state.proposalsProject === project) await loadProposals();
 }
@@ -2221,21 +2328,23 @@ elements.proposalsUndoButton.addEventListener("click", () => {
 });
 
 async function revertProposal(proposal) {
+  const failure = failureNotes.begin(elements.proposalsError, "revertProposal");
   const project = state.proposalsProject;
   if (!project) return;
   try {
     await proposalVerb(proposal, "revert", undefined, project);
+    failureNotes.clear(failure);
     announce("已生成回退提案（新提案），仍需你批准后才会写回源码。");
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (state.proposalsProject !== project) return;
-    elements.proposalsError.hidden = false;
-    elements.proposalsError.textContent = describeFailure(error, "生成回退提案");
+    failureNotes.show(failure, error, "生成回退提案");
   }
   if (state.proposalsProject === project) await loadProposals();
 }
 
 async function recoverProposal(proposal, mode) {
+  const failure = failureNotes.begin(elements.proposalsError, `recover-${mode}`);
   const project = state.proposalsProject;
   if (!project) return;
   const confirmed = await askConfirm(
@@ -2249,6 +2358,7 @@ async function recoverProposal(proposal, mode) {
   }
   try {
     const outcome = await proposalVerb(proposal, "recover", { mode }, project);
+    failureNotes.clear(failure);
     announce(
       outcome.result.status === "rolled-back"
         ? "已回滚到应用前内容，项目写入已解除阻止。"
@@ -2257,17 +2367,16 @@ async function recoverProposal(proposal, mode) {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (state.proposalsProject !== project) return;
-    elements.proposalsError.hidden = false;
-    elements.proposalsError.textContent =
-      error.code === "conflict"
+    failureNotes.show(failure, null, null, error.code === "conflict"
         ? "恢复失败：文件在失败后被外部改动（conflict）。请人工核对，工作台不会覆盖你的修改。"
-        : describeFailure(error, "恢复");
+        : describeFailure(error, "恢复"));
     announce(elements.proposalsError.textContent);
   }
   if (state.proposalsProject === project) await loadProposals();
 }
 
 elements.proposalsClose.addEventListener("click", () => {
+  failureNotes.dismiss(elements.proposalsPanel);
   invalidatePanel(elements.proposalsPanel);
   elements.proposalsPanel.hidden = true;
   restorePanelTrigger();
@@ -2323,7 +2432,6 @@ async function openAssets(project) {
   elements.assetsHeading.textContent = `资产库 · ${project.name}`;
   elements.assetsScope.textContent = `目录：${project.canonicalPath}`;
   elements.assetsPanel.hidden = false;
-  elements.assetsError.hidden = true;
   focusIntoPanel(elements.assetsHeading);
   await loadAssets();
 }
@@ -2341,6 +2449,7 @@ function assetQueryString() {
 }
 
 async function loadAssets() {
+  const failure = failureNotes.begin(elements.assetsError, "loadAssets");
   const project = state.assetsProject;
   if (!project) return;
   const scope = readScope(project);
@@ -2351,13 +2460,12 @@ async function loadAssets() {
     );
     if (!panelReadIsCurrent(token)) return;
     state.assets = listing.assets || [];
-    elements.assetsError.hidden = true;
+    failureNotes.clear(failure);
     renderAssets();
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    elements.assetsError.hidden = false;
-    elements.assetsError.textContent = describeFailure(error, "读取资产");
+    failureNotes.show(failure, error, "读取资产");
   }
 }
 
@@ -2412,6 +2520,7 @@ function paintAssetSelection(previousId, assetId) {
 }
 
 async function selectAsset(assetId) {
+  const failure = failureNotes.begin(elements.assetsError, "selectAsset");
   const project = state.assetsProject;
   if (!project) return;
   const previousId = state.selectedAssetId;
@@ -2424,13 +2533,13 @@ async function selectAsset(assetId) {
       ROUTES.asset(project.projectId, assetId)
     );
     if (!panelReadIsCurrent(token)) return;
+    failureNotes.clear(failure);
     state.selectedAsset = payload.asset;
     renderAssetDetail(payload.asset);
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    elements.assetsError.hidden = false;
-    elements.assetsError.textContent = describeFailure(error, "读取资产详情");
+    failureNotes.show(failure, error, "读取资产详情");
   }
 }
 
@@ -2524,6 +2633,7 @@ function renderPreviewExternal(descriptor) {
 }
 
 async function showAssetPreview(mode) {
+  const failure = failureNotes.begin(elements.assetsError, "showAssetPreview");
   const project = state.assetsProject;
   const asset = state.selectedAsset;
   if (!project || !asset) return;
@@ -2534,6 +2644,7 @@ async function showAssetPreview(mode) {
       ROUTES.assetPreview(project.projectId, asset.assetId)
     );
     if (!panelReadIsCurrent(token)) return;
+    failureNotes.clear(failure);
     elements.assetPreviewEnable.hidden =
       descriptor.dynamicAvailable === false || descriptor.dynamicUrl !== null;
     renderPreviewExternal(descriptor);
@@ -2561,13 +2672,13 @@ async function showAssetPreview(mode) {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    elements.assetsError.hidden = false;
-    elements.assetsError.textContent = describeFailure(error, "打开预览");
+    failureNotes.show(failure, error, "打开预览");
     elements.assetPreviewExternal.hidden = true;
   }
 }
 
 async function enableDynamicPreview() {
+  const failure = failureNotes.begin(elements.assetsError, "enableDynamicPreview");
   const project = state.assetsProject;
   const asset = state.selectedAsset;
   if (!project || !asset) return;
@@ -2601,13 +2712,13 @@ async function enableDynamicPreview() {
     await loadAssets();
     // The descriptor is the authority on whether dynamic preview is now
     // available: re-read it instead of guessing in the UI.
+    failureNotes.clear(failure);
     await showAssetPreview("dynamic");
     announce("已启用动态预览（仍保持隔离与无凭证）。");
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (state.assetsProject !== project) return;
-    elements.assetsError.hidden = false;
-    elements.assetsError.textContent = describeFailure(error, "启用动态预览");
+    failureNotes.show(failure, error, "启用动态预览");
   }
 }
 
@@ -2617,6 +2728,7 @@ elements.assetsFilter.addEventListener("submit", (event) => {
   announce("已应用资产检索条件。");
 });
 elements.assetsClose.addEventListener("click", () => {
+  failureNotes.dismiss(elements.assetsPanel);
   invalidatePanel(elements.assetsPanel);
   elements.assetsPanel.hidden = true;
   restorePanelTrigger();
@@ -2649,10 +2761,7 @@ function documentKind(asset) {
   return asset && asset.kind === "page" ? "page" : "component";
 }
 
-function showDocumentError(error, action) {
-  elements.documentError.hidden = false;
-  elements.documentError.textContent = describeFailure(error, action);
-}
+
 
 function renderDocumentValidation(verdict, kind) {
   const errors = verdict.errors || [];
@@ -2684,7 +2793,6 @@ async function openDocument(asset, project = state.assetsProject) {
   state.documentProject = project;
   state.documentAsset = asset;
   const kind = documentKind(asset);
-  elements.documentError.hidden = true;
   elements.documentHeading.textContent =
     `${kind === "page" ? "页面" : "组件"} · ${asset.name}`;
   elements.documentScope.textContent =
@@ -2712,6 +2820,7 @@ async function openDocument(asset, project = state.assetsProject) {
 }
 
 async function loadDocument() {
+  const failure = failureNotes.begin(elements.documentError, "loadDocument");
   const project = state.documentProject;
   const asset = state.documentAsset;
   if (!project || !asset) return;
@@ -2723,6 +2832,7 @@ async function loadDocument() {
       ROUTES.assetDocument(project.projectId, asset.assetId, DOCUMENT_VIEWS[kind])
     );
     if (!panelReadIsCurrent(token)) return;
+    failureNotes.clear(failure);
     const text = kind === "page" ? payload.layout : payload.definition;
     elements.documentText.value = JSON.stringify(text, null, 2);
     markDocumentBufferLoaded(project, asset);
@@ -2737,7 +2847,7 @@ async function loadDocument() {
     if (!panelReadIsCurrent(token)) return;
     // 读取没有完成，状态行不能继续停在“正在载入”。
     elements.documentStatus.textContent = "";
-    showDocumentError(error, "读取文档");
+    failureNotes.show(failure, error, "读取文档");
   }
 }
 
@@ -2785,12 +2895,12 @@ function markDocumentBufferLoaded(project, asset) {
 }
 
 async function saveDocument() {
+  const failure = failureNotes.begin(elements.documentError, "saveDocument");
   const project = state.documentProject;
   const asset = state.documentAsset;
   if (!project || !asset) return;
   if (!documentBufferMatches(project, asset)) {
-    elements.documentError.hidden = false;
-    elements.documentError.textContent = "该目标的文档尚未载入完成，未保存。";
+    failureNotes.show(failure, null, null, "该目标的文档尚未载入完成，未保存。");
     announce("文档尚未载入完成，未保存。");
     return;
   }
@@ -2827,7 +2937,7 @@ async function saveDocument() {
       // 写入已在它自己的资产上完成；本页现在显示的是另一个资产。
       return;
     }
-    elements.documentError.hidden = true;
+    failureNotes.clear(failure);
     renderDocumentValidation(payload.result.validation, kind);
     elements.documentStatus.textContent =
       "草稿已保存并通过校验；发布新版本后才会成为固定修订。";
@@ -2841,18 +2951,18 @@ async function saveDocument() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!documentTargetIsCurrent(project, asset)) return;
-    showDocumentError(error, "保存文档草稿");
+    failureNotes.show(failure, error, "保存文档草稿");
     await loadDocument();
   }
 }
 
 async function publishDocument() {
+  const failure = failureNotes.begin(elements.documentError, "publishDocument");
   const project = state.documentProject;
   const asset = state.documentAsset;
   if (!project || !asset) return;
   if (!documentBufferMatches(project, asset)) {
-    elements.documentError.hidden = false;
-    elements.documentError.textContent = "该目标的文档尚未载入完成，未发布。";
+    failureNotes.show(failure, null, null, "该目标的文档尚未载入完成，未发布。");
     announce("文档尚未载入完成，未发布。");
     return;
   }
@@ -2873,7 +2983,7 @@ async function publishDocument() {
       }
     );
     if (!documentTargetIsCurrent(project, asset)) return;
-    elements.documentError.hidden = true;
+    failureNotes.clear(failure);
     renderDocumentValidation(payload.result.validation, kind);
     // A publish advances the counter too, so the next save or publish must
     // adopt it here or the service refuses it as stale (R04).
@@ -2887,12 +2997,13 @@ async function publishDocument() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!documentTargetIsCurrent(project, asset)) return;
-    showDocumentError(error, "发布文档修订");
+    failureNotes.show(failure, error, "发布文档修订");
     await loadDocument();
   }
 }
 
 async function renderInstance() {
+  const failure = failureNotes.begin(elements.documentError, "renderInstance");
   const project = state.documentProject;
   const asset = state.documentAsset;
   if (!project || !asset) return;
@@ -2919,7 +3030,7 @@ async function renderInstance() {
       ROUTES.assetDocument(project.projectId, asset.assetId, "instance") + query
     );
     if (!panelReadIsCurrent(token)) return;
-    elements.documentError.hidden = true;
+    failureNotes.clear(failure);
     elements.instanceVariants.textContent =
       (payload.declared.variants || []).join("、") || "未声明";
     elements.instanceStates.textContent =
@@ -2937,11 +3048,12 @@ async function renderInstance() {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
     elements.instanceNote.textContent = "";
-    showDocumentError(error, "渲染组件样例");
+    failureNotes.show(failure, error, "渲染组件样例");
   }
 }
 
 async function createDocument(kind) {
+  const failure = failureNotes.begin(elements.assetsError, `create-${kind}`);
   const project = state.assetsProject;
   if (!project) return;
   const label = kind === "page" ? "页面" : "组件";
@@ -2981,7 +3093,7 @@ async function createDocument(kind) {
       announce(`已创建${label}文档；当前视图已切换，未自动打开。`);
       return;
     }
-    elements.assetsError.hidden = true;
+    failureNotes.clear(failure);
     await loadAssets();
     if (
       !state.assetsProject ||
@@ -3012,8 +3124,7 @@ async function createDocument(kind) {
     if (!state.assetsProject || state.assetsProject.projectId !== project.projectId) {
       return;
     }
-    elements.assetsError.hidden = false;
-    elements.assetsError.textContent = describeFailure(error, "新建文档");
+    failureNotes.show(failure, error, "新建文档");
   }
 }
 
@@ -3041,6 +3152,7 @@ function PAGE_TEMPLATE(name) {
 }
 
 async function distillCandidate(event) {
+  const failure = failureNotes.begin(elements.documentError, "distillCandidate");
   event.preventDefault();
   const project = state.documentProject;
   const asset = state.documentAsset;
@@ -3069,7 +3181,7 @@ async function distillCandidate(event) {
     );
     if (!documentTargetIsCurrent(project, asset)) return;
     const result = payload.result;
-    elements.documentError.hidden = true;
+    failureNotes.clear(failure);
     elements.distillResult.textContent =
       `候选 ${result.assetId} 已创建（草稿，complete=${result.candidate.complete}）：` +
       `需补全公开参数与依赖后才能发布。`;
@@ -3079,7 +3191,7 @@ async function distillCandidate(event) {
     if (handleSessionFailure(error)) return;
     if (!documentTargetIsCurrent(project, asset)) return;
     elements.distillResult.textContent = "";
-    showDocumentError(error, "生成提炼候选");
+    failureNotes.show(failure, error, "生成提炼候选");
   }
 }
 
@@ -3091,6 +3203,7 @@ elements.documentReload.addEventListener("click", loadDocument);
 elements.instanceRender.addEventListener("click", renderInstance);
 elements.distillForm.addEventListener("submit", distillCandidate);
 elements.documentClose.addEventListener("click", () => {
+  failureNotes.dismiss(elements.documentPanel);
   invalidatePanel(elements.documentPanel);
   elements.documentPanel.hidden = true;
   restorePanelTrigger();
@@ -3116,10 +3229,7 @@ function tokenErrorLabel(kind) {
   return TOKEN_ERROR_LABELS[kind] || kind;
 }
 
-function showTokensError(error, action) {
-  elements.tokensError.hidden = false;
-  elements.tokensError.textContent = describeFailure(error, action);
-}
+
 
 async function openDesignSystem(asset) {
   const project = state.assetsProject;
@@ -3127,7 +3237,6 @@ async function openDesignSystem(asset) {
   prepareTokensBuffer(project, asset);
   state.tokensProject = project;
   state.tokensAsset = asset;
-  elements.tokensError.hidden = true;
   elements.tokensHeading.textContent = `设计系统 · ${asset.name}`;
   elements.tokensScope.textContent =
     `项目：${project.name} · 目录：${project.canonicalPath}`;
@@ -3159,6 +3268,7 @@ async function openDesignSystem(asset) {
 }
 
 async function loadTokenDocument() {
+  const failure = failureNotes.begin(elements.tokensError, "loadTokenDocument");
   const project = state.tokensProject;
   const asset = state.tokensAsset;
   if (!project || !asset) return;
@@ -3169,6 +3279,7 @@ async function loadTokenDocument() {
       ROUTES.assetTokens(project.projectId, asset.assetId, "document")
     );
     if (!panelReadIsCurrent(token)) return;
+    failureNotes.clear(failure);
     elements.tokensDocument.value = payload.text;
     markTokensBufferLoaded(project, asset);
     renderThemeOptions(payload.themes || []);
@@ -3182,7 +3293,7 @@ async function loadTokenDocument() {
     if (!panelReadIsCurrent(token)) return;
     // 读取没有完成，状态行不能继续停在“正在载入”。
     elements.tokensStatus.textContent = "";
-    showTokensError(error, "读取 令牌文件");
+    failureNotes.show(failure, error, "读取 令牌文件");
   }
 }
 
@@ -3226,6 +3337,7 @@ function renderTokenValidation(verdict) {
 }
 
 async function loadTokenValidation() {
+  const failure = failureNotes.begin(elements.tokensError, "loadTokenValidation");
   const project = state.tokensProject;
   const asset = state.tokensAsset;
   if (!project || !asset) return null;
@@ -3236,6 +3348,7 @@ async function loadTokenValidation() {
       ROUTES.assetTokens(project.projectId, asset.assetId, "validation")
     );
     if (!panelReadIsCurrent(token)) return null;
+    failureNotes.clear(failure);
     renderTokenValidation(verdict);
     return verdict;
   } catch (error) {
@@ -3243,12 +3356,13 @@ async function loadTokenValidation() {
     if (!panelReadIsCurrent(token)) return null;
     elements.tokensValidation.textContent = "";
     elements.tokensValidationErrors.textContent = "";
-    showTokensError(error, "读取 tokens 校验结果");
+    failureNotes.show(failure, error, "读取 tokens 校验结果");
     return null;
   }
 }
 
 async function loadTokenAffected() {
+  const failure = failureNotes.begin(elements.tokensError, "loadTokenAffected");
   const project = state.tokensProject;
   const asset = state.tokensAsset;
   if (!project || !asset) return;
@@ -3259,6 +3373,7 @@ async function loadTokenAffected() {
       ROUTES.assetTokens(project.projectId, asset.assetId, "affected")
     );
     if (!panelReadIsCurrent(token)) return;
+    failureNotes.clear(failure);
     elements.tokensAffectedNote.textContent = payload.note || "";
     elements.tokensAffected.textContent = "";
     for (const entry of payload.components || []) {
@@ -3280,7 +3395,7 @@ async function loadTokenAffected() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    showTokensError(error, "读取受影响的引用");
+    failureNotes.show(failure, error, "读取受影响的引用");
   }
 }
 
@@ -3322,12 +3437,12 @@ function markTokensBufferLoaded(project, asset) {
 }
 
 async function saveTokenDraft() {
+  const failure = failureNotes.begin(elements.tokensError, "saveTokenDraft");
   const project = state.tokensProject;
   const asset = state.tokensAsset;
   if (!project || !asset) return;
   if (!tokensBufferMatches(project, asset)) {
-    elements.tokensError.hidden = false;
-    elements.tokensError.textContent = "该目标的令牌文件尚未载入完成，未保存。";
+    failureNotes.show(failure, null, null, "该目标的令牌文件尚未载入完成，未保存。");
     announce("令牌文件尚未载入完成，未保存。");
     return;
   }
@@ -3362,7 +3477,7 @@ async function saveTokenDraft() {
     );
     if (!tokensTargetIsCurrent(project, asset)) return;
     renderTokenValidation(payload.result.validation);
-    elements.tokensError.hidden = true;
+    failureNotes.clear(failure);
     // The write advanced the asset's counter. Adopt it before announcing the
     // save: the status text is what a caller waits on, and a publish issued
     // the moment it appears must already carry the new counter (R04).
@@ -3373,18 +3488,18 @@ async function saveTokenDraft() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!tokensTargetIsCurrent(project, asset)) return;
-    showTokensError(error, "保存 tokens 草稿");
+    failureNotes.show(failure, error, "保存 tokens 草稿");
     await loadTokenValidation();
   }
 }
 
 async function publishTokens() {
+  const failure = failureNotes.begin(elements.tokensError, "publishTokens");
   const project = state.tokensProject;
   const asset = state.tokensAsset;
   if (!project || !asset) return;
   if (!tokensBufferMatches(project, asset)) {
-    elements.tokensError.hidden = false;
-    elements.tokensError.textContent = "该目标的令牌文件尚未载入完成，未发布。";
+    failureNotes.show(failure, null, null, "该目标的令牌文件尚未载入完成，未发布。");
     announce("令牌文件尚未载入完成，未发布。");
     return;
   }
@@ -3404,7 +3519,7 @@ async function publishTokens() {
     );
     if (!tokensTargetIsCurrent(project, asset)) return;
     const result = payload.result;
-    elements.tokensError.hidden = true;
+    failureNotes.clear(failure);
     renderTokenValidation(result.validation);
     // Adopt before the status line, for the same reason the save path does:
     // the next write must carry the counter this publish produced (R04).
@@ -3416,12 +3531,13 @@ async function publishTokens() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!tokensTargetIsCurrent(project, asset)) return;
-    showTokensError(error, "发布 tokens 修订");
+    failureNotes.show(failure, error, "发布 tokens 修订");
     await loadTokenValidation();
   }
 }
 
 async function renderTokenPreview() {
+  const failure = failureNotes.begin(elements.tokensError, "renderTokenPreview");
   const project = state.tokensProject;
   const asset = state.tokensAsset;
   if (!project || !asset) return;
@@ -3434,7 +3550,7 @@ async function renderTokenPreview() {
       ROUTES.assetTokens(project.projectId, asset.assetId, "preview") + query
     );
     if (!panelReadIsCurrent(token)) return;
-    elements.tokensError.hidden = true;
+    failureNotes.clear(failure);
     elements.tokensPreviewFrame.setAttribute("sandbox", "");
     elements.tokensPreviewFrame.setAttribute("src", payload.previewUrl);
     elements.tokensPreviewFrame.hidden = false;
@@ -3445,11 +3561,12 @@ async function renderTokenPreview() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    showTokensError(error, "渲染样例预览");
+    failureNotes.show(failure, error, "渲染样例预览");
   }
 }
 
 async function loadTokenDiff() {
+  const failure = failureNotes.begin(elements.tokensError, "loadTokenDiff");
   const project = state.tokensProject;
   const asset = state.tokensAsset;
   if (!project || !asset) return;
@@ -3460,7 +3577,7 @@ async function loadTokenDiff() {
       ROUTES.assetTokens(project.projectId, asset.assetId, "diff")
     );
     if (!panelReadIsCurrent(token)) return;
-    elements.tokensError.hidden = true;
+    failureNotes.clear(failure);
     elements.tokensDiffCounts.textContent =
       `第 ${payload.from.revisionNumber} 次 → 第 ${payload.to.revisionNumber} 次修订：` +
       `变更 ${payload.counts.changed} · 新增 ${payload.counts.added} · 删除 ${payload.counts.removed}`;
@@ -3495,11 +3612,12 @@ async function loadTokenDiff() {
         "还没有两个可比较的修订；先发布两次修订再比较。";
       return;
     }
-    showTokensError(error, "比较版本差异");
+    failureNotes.show(failure, error, "比较版本差异");
   }
 }
 
 async function proposeBaseline(event) {
+  const failure = failureNotes.begin(elements.tokensError, "proposeBaseline");
   event.preventDefault();
   const project = state.tokensProject;
   const asset = state.tokensAsset;
@@ -3522,7 +3640,7 @@ async function proposeBaseline(event) {
     );
     if (!tokensTargetIsCurrent(project, asset)) return;
     const proposal = payload.result;
-    elements.tokensError.hidden = true;
+    failureNotes.clear(failure);
     elements.tokensBaselineResult.textContent =
       `提案 ${proposal.proposalId} 状态：${proposalStateLabel(proposal.state)} · ` +
       `目标 ${proposal.changes[0].path}。请到“变更提案”面板复核 diff 并授权；` +
@@ -3532,11 +3650,12 @@ async function proposeBaseline(event) {
     if (handleSessionFailure(error)) return;
     if (!tokensTargetIsCurrent(project, asset)) return;
     elements.tokensBaselineResult.textContent = "";
-    showTokensError(error, "生成基线替换提案");
+    failureNotes.show(failure, error, "生成基线替换提案");
   }
 }
 
 async function proposeNotes(event) {
+  const failure = failureNotes.begin(elements.tokensError, "proposeNotes");
   event.preventDefault();
   const project = state.tokensProject;
   if (!project) return;
@@ -3564,7 +3683,7 @@ async function proposeNotes(event) {
     );
     if (state.tokensProject !== project) return;
     const proposal = payload.result.proposal;
-    elements.tokensError.hidden = true;
+    failureNotes.clear(failure);
     elements.notesResult.textContent =
       `提案 ${proposal.proposalId} 状态：${proposalStateLabel(proposal.state)} · ` +
       `目标 ${proposal.changes[0].path}。请到“变更提案”面板复核 diff 并授权；` +
@@ -3574,7 +3693,7 @@ async function proposeNotes(event) {
     if (handleSessionFailure(error)) return;
     if (state.tokensProject !== project) return;
     elements.notesResult.textContent = "";
-    showTokensError(error, "生成设计说明提案");
+    failureNotes.show(failure, error, "生成设计说明提案");
   }
 }
 
@@ -3586,6 +3705,7 @@ elements.tokensDiffButton.addEventListener("click", loadTokenDiff);
 elements.tokensBaselineForm.addEventListener("submit", proposeBaseline);
 elements.notesForm.addEventListener("submit", proposeNotes);
 elements.tokensClose.addEventListener("click", () => {
+  failureNotes.dismiss(elements.tokensPanel);
   invalidatePanel(elements.tokensPanel);
   elements.tokensPanel.hidden = true;
   restorePanelTrigger();
@@ -3634,10 +3754,7 @@ function setCanvasSaveState(kind, message) {
   elements.canvasDirtyNote.hidden = !(kind === "failed" || kind === "conflict");
 }
 
-function showCanvasError(error, action) {
-  elements.canvasError.hidden = false;
-  elements.canvasError.textContent = describeFailure(error, action);
-}
+
 
 // -- local draft mirror (the server stays authoritative) ----------------
 
@@ -3860,6 +3977,7 @@ async function flushCanvasQueue() {
   const wire = commands.map((command) => ({ ...command }));
   // 这份草稿一旦被显式丢弃，本请求的结果就与当前页面无关了。
   const draftEpoch = state.canvasDraftEpoch;
+  const failure = failureNotes.begin(elements.canvasError, "flushCanvasQueue");
   setCanvasSaveState("saving");
   const request = (async () => {
     try {
@@ -3879,6 +3997,7 @@ async function flushCanvasQueue() {
       );
       if (draftEpoch !== state.canvasDraftEpoch) return false;
       if (!canvasTargetIsCurrent(project, canvas)) return false;
+      failureNotes.clear(failure);
       adoptCanvasPayload(payload);
       setCanvasSaveState("saved");
       return true;
@@ -3896,13 +4015,11 @@ async function flushCanvasQueue() {
       state.canvasQueue = [...commands, ...state.canvasQueue];
       if (error.status === 409) {
         setCanvasSaveState("conflict");
-        elements.canvasError.hidden = false;
-        elements.canvasError.textContent =
-          "保存冲突：另一窗口或智能体已写入该画布。本页草稿未被覆盖，可另存分支。";
+        failureNotes.show(failure, null, null, "保存冲突：另一窗口或智能体已写入该画布。本页草稿未被覆盖，可另存分支。");
         return false;
       }
       setCanvasSaveState("failed");
-      showCanvasError(error, "保存画布编辑");
+      failureNotes.show(failure, error, "保存画布编辑");
       return false;
     } finally {
       if (state.canvasInFlight === request) state.canvasInFlight = null;
@@ -4429,6 +4546,7 @@ function moveSelectionBy(dx, dy) {
 }
 
 async function canvasUndoRedo(verb) {
+  const failure = failureNotes.begin(elements.canvasError, `canvas-${verb}`);
   if (!state.canvas || !state.canvasProject) return;
   const project = state.canvasProject;
   const canvas = state.canvas;
@@ -4453,6 +4571,7 @@ async function canvasUndoRedo(verb) {
       }
     );
     if (!canvasTargetIsCurrent(project, canvas)) return;
+    failureNotes.clear(failure);
     adoptCanvasPayload(payload);
     setCanvasSaveState("saved");
     announce(verb === "undo" ? "已撤销一步。" : "已重做一步。");
@@ -4462,7 +4581,7 @@ async function canvasUndoRedo(verb) {
     if (error.status === 409) {
       setCanvasSaveState("conflict");
     } else {
-      showCanvasError(error, verb === "undo" ? "撤销" : "重做");
+      failureNotes.show(failure, error, verb === "undo" ? "撤销" : "重做");
     }
   }
 }
@@ -4571,6 +4690,7 @@ function layerSelection(action) {
 // -- board and canvas lifecycle ------------------------------------------
 
 async function loadCanvases({ reloadSelected = true } = {}) {
+  const failure = failureNotes.begin(elements.canvasError, "loadCanvases");
   const project = state.canvasProject;
   if (!project) {
     // A reload before the panel finished opening has nothing to load. Say so
@@ -4586,6 +4706,7 @@ async function loadCanvases({ reloadSelected = true } = {}) {
   try {
     const payload = await api(ROUTES.canvases(project.projectId));
     if (!panelReadIsCurrent(token)) return;
+    failureNotes.clear(failure);
     state.canvases = payload.canvases || [];
     elements.canvasSelect.textContent = "";
     for (const row of state.canvases) {
@@ -4618,11 +4739,12 @@ async function loadCanvases({ reloadSelected = true } = {}) {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    showCanvasError(error, "读取画布列表");
+    failureNotes.show(failure, error, "读取画布列表");
   }
 }
 
 async function loadCanvas(canvasId) {
+  const failure = failureNotes.begin(elements.canvasError, "loadCanvas");
   const project = state.canvasProject;
   if (!project) return;
   // 同一项目的不同画布由本族序号区分；项目归属仍由 live scope 校验。
@@ -4656,7 +4778,7 @@ async function loadCanvas(canvasId) {
     state.canvasSelection = [];
     state.canvasQueue = [];
     clearCanvasTimers();
-    elements.canvasError.hidden = true;
+    failureNotes.clear(failure);
     elements.canvasSelect.value = canvasId;
     setCanvasSaveState("saved", "已保存（已载入服务端状态）");
     renderCanvas();
@@ -4666,11 +4788,12 @@ async function loadCanvas(canvasId) {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    showCanvasError(error, "读取画布");
+    failureNotes.show(failure, error, "读取画布");
   }
 }
 
 async function loadProjectInstances() {
+  const failure = failureNotes.begin(elements.canvasError, "loadProjectInstances");
   const project = state.canvasProject;
   if (!project) return;
   const scope = readScope(project);
@@ -4678,6 +4801,7 @@ async function loadProjectInstances() {
   try {
     const payload = await api(ROUTES.instances(project.projectId));
     if (!panelReadIsCurrent(token)) return;
+    failureNotes.clear(failure);
     state.canvasInstances = new Map(
       (payload.instances || []).map((row) => [row.instanceId, row])
     );
@@ -4685,7 +4809,7 @@ async function loadProjectInstances() {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
     state.canvasInstances = new Map();
-    showCanvasError(error, "读取固定资产实例");
+    failureNotes.show(failure, error, "读取固定资产实例");
   }
 }
 
@@ -4703,7 +4827,6 @@ async function openCanvas(project) {
   elements.canvasHeading.textContent = `画布 · ${project.name}`;
   elements.canvasScope.textContent =
     `项目：${project.name} · 目录：${project.canonicalPath}`;
-  elements.canvasError.hidden = true;
   elements.canvasPanel.hidden = false;
   focusIntoPanel(elements.canvasHeading);
   // 打开流程等待实例读取时，新建画布可能已完成更新；旧流程不能再清掉新草稿。
@@ -4717,6 +4840,7 @@ async function openCanvas(project) {
 }
 
 async function createCanvas(event) {
+  const failure = failureNotes.begin(elements.canvasError, "createCanvas");
   event.preventDefault();
   // 新画布会接管视图并清空队列；与 reload/select 一样，先结算当前草稿。
   // 用户拒绝丢弃时不创建，原画布与草稿都留在原位。
@@ -4796,7 +4920,7 @@ async function createCanvas(event) {
       state.canvasBoardId = payload.result.document.boards[0].id;
       state.canvasSelection = [];
       state.canvasQueue = [];
-      elements.canvasError.hidden = true;
+      failureNotes.clear(failure);
       setCanvasSaveState("saved");
       renderContext(null);
     }
@@ -4807,7 +4931,7 @@ async function createCanvas(event) {
     if (!state.canvasProject || state.canvasProject.projectId !== project.projectId) {
       return;
     }
-    showCanvasError(error, "新建画布");
+    failureNotes.show(failure, error, "新建画布");
   }
 }
 
@@ -4952,6 +5076,7 @@ function applyNodeGeometry() {
 }
 
 function applyInstanceParams() {
+  const failure = failureNotes.begin(elements.canvasError, "applyInstanceParams");
   const nodes = selectedNodes();
   if (nodes.length !== 1 || nodes[0].type !== "instance") return;
   const board = activeBoard();
@@ -4959,9 +5084,10 @@ function applyInstanceParams() {
   try {
     params = JSON.parse(elements.canvasInstanceParams.value || "{}");
   } catch (error) {
-    showCanvasError({ message: error.message, code: "invalid-input" }, "解析实例参数");
+    failureNotes.show(failure, { message: error.message, code: "invalid-input" }, "解析实例参数");
     return;
   }
+  failureNotes.clear(failure);
   queueCanvasCommand({
     kind: "instance-params",
     boardId: board.id,
@@ -4971,6 +5097,7 @@ function applyInstanceParams() {
 }
 
 async function upgradeInstance() {
+  const failure = failureNotes.begin(elements.canvasError, "upgradeInstance");
   const nodes = selectedNodes();
   if (nodes.length !== 1 || nodes[0].type !== "instance") return;
   const project = state.canvasProject;
@@ -5007,15 +5134,17 @@ async function upgradeInstance() {
     await loadProjectInstances();
     if (state.canvasProject !== project) return;
     renderCanvas();
+    failureNotes.clear(failure);
     announce(`实例已升级（${payload.result.updatedInstanceIds.length} 个）。`);
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (state.canvasProject !== project) return;
-    showCanvasError(error, "升级实例版本");
+    failureNotes.show(failure, error, "升级实例版本");
   }
 }
 
 async function forkCanvas() {
+  const failure = failureNotes.begin(elements.canvasError, "forkCanvas");
   if (!state.canvas || !state.canvasProject) return;
   // 已知不可写的项目无法另存；不能先让维护者输入名称再撞服务端拒绝。
   // 列表快照可能落后于服务端授权：拒绝前先重读一次，避免误拒已恢复的
@@ -5023,10 +5152,8 @@ async function forkCanvas() {
   if (!canvasProjectWritable()) await loadProjects();
   if (!state.canvas || !state.canvasProject) return;
   if (!canvasProjectWritable()) {
-    elements.canvasError.hidden = false;
-    elements.canvasError.textContent =
-      "项目当前不可写，无法把草稿另存为服务端画布；草稿仍在内存中，" +
-      "可明确丢弃编辑后重新读取当前项目。";
+    failureNotes.show(failure, null, null, "项目当前不可写，无法把草稿另存为服务端画布；草稿仍在内存中，" +
+      "可明确丢弃编辑后重新读取当前项目。");
     announce(elements.canvasError.textContent);
     return;
   }
@@ -5070,7 +5197,10 @@ async function forkCanvas() {
     state.canvasHistory = payload.result.history;
     state.canvasBoardId = payload.result.document.boards[0].id;
     state.canvasQueue = [];
-    elements.canvasError.hidden = true;
+    failureNotes.clear(failure);
+    failureNotes.clear(failureNotes.begin(elements.canvasError, "flushCanvasQueue", project));
+    failureNotes.clear(failureNotes.begin(elements.canvasError, "draft-leave", project));
+    failureNotes.clear(failureNotes.begin(elements.listError, "draft-leave"));
     setCanvasSaveState("saved");
     await loadCanvases();
     // 另存让草稿有了落点；此前被阻塞的服务端当前项目要重新读取才能收敛。
@@ -5079,11 +5209,12 @@ async function forkCanvas() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!canvasTargetIsCurrent(project, canvas)) return;
-    showCanvasError(error, "另存分支");
+    failureNotes.show(failure, error, "另存分支");
   }
 }
 
 async function showCanvasSnapshot() {
+  const failure = failureNotes.begin(elements.canvasError, "showCanvasSnapshot");
   if (!state.canvas || !state.canvasProject) return;
   const project = state.canvasProject;
   const canvas = state.canvas;
@@ -5101,6 +5232,7 @@ async function showCanvasSnapshot() {
         `?boardId=${encodeURIComponent(boardId || "")}`
     );
     if (!canvasPreviewIsCurrent(token, project, canvas)) return;
+    failureNotes.clear(failure);
     elements.canvasSnapshotFrame.setAttribute("sandbox", "");
     elements.canvasSnapshotFrame.setAttribute("src", payload.previewUrl);
     elements.canvasSnapshotFrame.hidden = false;
@@ -5112,7 +5244,7 @@ async function showCanvasSnapshot() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!canvasPreviewIsCurrent(token, project, canvas)) return;
-    showCanvasError(error, "生成快照");
+    failureNotes.show(failure, error, "生成快照");
   }
 }
 
@@ -5127,6 +5259,7 @@ async function placeAssetOnCanvas(asset, point) {
     announce("先新建或载入一个画板。");
     return;
   }
+  const failure = failureNotes.begin(elements.canvasError, "placeAssetOnCanvas");
   try {
     const created = await api(
       ROUTES.projectAction(project.projectId, "instances"),
@@ -5148,6 +5281,7 @@ async function placeAssetOnCanvas(asset, point) {
       announce("资产实例已创建；画布已切换，节点未加入当前画布。");
       return;
     }
+    failureNotes.clear(failure);
     const instance = created.result;
     state.canvasInstances.set(instance.instanceId, instance);
     const node = {
@@ -5170,7 +5304,7 @@ async function placeAssetOnCanvas(asset, point) {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!canvasTargetIsCurrent(project, canvas)) return;
-    showCanvasError(error, "放入画布");
+    failureNotes.show(failure, error, "放入画布");
   }
 }
 
@@ -5274,6 +5408,7 @@ elements.canvasClose.addEventListener("click", async () => {
   // 等待期间会话可能已经进入终态：失效会话的清理不是用户确认丢弃，
   // 关闭链不能替它释放草稿，也不能把隐藏的认证表面重新显示出来。
   if (state.sessionFailed) return;
+  failureNotes.dismiss(elements.canvasPanel);
   invalidatePanel(elements.canvasPanel);
   elements.canvasPanel.hidden = true;
   restorePanelTrigger();
@@ -5334,10 +5469,7 @@ window.addEventListener("pointerup", async (event) => {
 
 // -- orchestration: flows, schemes, snapshots, context (WB-08) ----------
 
-function showOrchError(element, error, action) {
-  element.hidden = false;
-  element.textContent = describeFailure(error, action);
-}
+
 
 function flowEndpointOptions(select, board) {
   // Rebuilding both dropdowns on every render means a drag recreates 200 options
@@ -5502,6 +5634,7 @@ async function deriveScheme() {
 // -- fixed snapshots and comparison -------------------------------------
 
 async function loadSnapshots() {
+  const failure = failureNotes.begin(elements.canvasError, "loadSnapshots");
   if (!state.canvas || !state.canvasProject) return;
   const project = state.canvasProject;
   const canvas = state.canvas;
@@ -5512,6 +5645,7 @@ async function loadSnapshots() {
       ROUTES.canvas(project.projectId, canvas.canvasId) + "/snapshots"
     );
     if (!panelReadIsCurrent(token)) return;
+    failureNotes.clear(failure);
     state.snapshots = payload.snapshots || [];
     elements.snapshotList.textContent = "";
     if (state.snapshots.length === 0) {
@@ -5546,11 +5680,12 @@ async function loadSnapshots() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    showOrchError(elements.canvasError, error, "读取固定快照");
+    failureNotes.show(failure, error, "读取固定快照");
   }
 }
 
 async function createSnapshot() {
+  const failure = failureNotes.begin(elements.canvasError, "createSnapshot");
   if (!state.canvas || !state.canvasProject) return;
   // 快照取服务端已确认的画布。先让排队的编辑落地，才让快照覆盖维护者
   // 在屏幕上看到的画布；仍无法保存时不拍一张缺了编辑的快照。
@@ -5560,9 +5695,7 @@ async function createSnapshot() {
   const canvas = state.canvas;
   if (!project || !canvas) return;
   if (canvasHasUnsavedEdits()) {
-    elements.canvasError.hidden = false;
-    elements.canvasError.textContent =
-      "画布编辑尚未保存，固定快照会漏掉这些编辑；请先重试保存或另存分支。";
+    failureNotes.show(failure, null, null, "画布编辑尚未保存，固定快照会漏掉这些编辑；请先重试保存或另存分支。");
     announce(elements.canvasError.textContent);
     return;
   }
@@ -5581,17 +5714,18 @@ async function createSnapshot() {
       }
     );
     if (!canvasTargetIsCurrent(project, canvas)) return;
-    elements.canvasError.hidden = true;
+    failureNotes.clear(failure);
     await loadSnapshots();
     announce(`已固定快照（counter ${payload.result.counter}）。`);
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!canvasTargetIsCurrent(project, canvas)) return;
-    showOrchError(elements.canvasError, error, "固定快照");
+    failureNotes.show(failure, error, "固定快照");
   }
 }
 
 async function runComparison() {
+  const failure = failureNotes.begin(elements.canvasError, "runComparison");
   if (!state.canvas || !state.canvasProject) return;
   const project = state.canvasProject;
   const canvas = state.canvas;
@@ -5617,6 +5751,7 @@ async function runComparison() {
       }
     );
     if (!canvasTargetIsCurrent(project, canvas)) return;
+    failureNotes.clear(failure);
     const result = payload.result;
     elements.compareGrid.hidden = false;
     elements.compareLeftCaption.textContent =
@@ -5636,7 +5771,7 @@ async function runComparison() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!canvasTargetIsCurrent(project, canvas)) return;
-    showOrchError(elements.canvasError, error, "比较快照");
+    failureNotes.show(failure, error, "比较快照");
   }
 }
 
@@ -5694,6 +5829,7 @@ function renderContext(selection) {
 }
 
 async function buildContext() {
+  const failure = failureNotes.begin(elements.contextError, "buildContext");
   if (!state.canvas || !state.canvasProject) return;
   const project = state.canvasProject;
   const canvas = state.canvas;
@@ -5732,7 +5868,7 @@ async function buildContext() {
     if (!canvasContextIsCurrent(token, project, canvas, boardId, nodeIds)) {
       return;
     }
-    elements.contextError.hidden = true;
+    failureNotes.clear(failure);
     renderContext(payload.result);
     announce("已更新上下文选择。");
   } catch (error) {
@@ -5740,11 +5876,12 @@ async function buildContext() {
     if (!canvasContextIsCurrent(token, project, canvas, boardId, nodeIds)) {
       return;
     }
-    showOrchError(elements.contextError, error, "建立上下文");
+    failureNotes.show(failure, error, "建立上下文");
   }
 }
 
 async function confirmContext() {
+  const failure = failureNotes.begin(elements.contextError, "confirmContext");
   if (!state.canvas || !state.canvasProject || !state.context) {
     announce("先建立一个上下文选择。");
     return;
@@ -5776,7 +5913,7 @@ async function confirmContext() {
     if (!canvasConfirmIsCurrent(token, project, canvas, selectionId, digest)) {
       return;
     }
-    elements.contextError.hidden = true;
+    failureNotes.clear(failure);
     renderContext(payload.result);
     announce("已确认发送范围。");
   } catch (error) {
@@ -5784,7 +5921,7 @@ async function confirmContext() {
     if (!canvasConfirmIsCurrent(token, project, canvas, selectionId, digest)) {
       return;
     }
-    showOrchError(elements.contextError, error, "确认发送范围");
+    failureNotes.show(failure, error, "确认发送范围");
   }
 }
 
@@ -5815,10 +5952,7 @@ function workStateLabel(state) {
   return WORK_STATE_LABELS[state] || state;
 }
 
-function showWorkError(error, action) {
-  elements.workError.hidden = false;
-  elements.workError.textContent = describeFailure(error, action);
-}
+
 
 function selectedWorkRequest() {
   return (state.workRequests || []).find(
@@ -5831,7 +5965,6 @@ async function openWork(project) {
   elements.workHeading.textContent = `智能体任务 · ${project.name}`;
   elements.workScope.textContent =
     `项目：${project.name} · 目录：${project.canonicalPath}`;
-  elements.workError.hidden = true;
   elements.workPanel.hidden = false;
   focusIntoPanel(elements.workHeading);
   renderWorkContextNote();
@@ -5857,6 +5990,7 @@ function renderWorkContextNote() {
 }
 
 async function loadWorkRequests() {
+  const failure = failureNotes.begin(elements.workError, "loadWorkRequests");
   const project = state.workProject;
   if (!project) return;
   const scope = readScope(project);
@@ -5865,7 +5999,7 @@ async function loadWorkRequests() {
     const payload = await api(ROUTES.requests(project.projectId));
     if (!panelReadIsCurrent(token)) return;
     state.workRequests = payload.requests || [];
-    elements.workError.hidden = true;
+    failureNotes.clear(failure);
     renderWorkList();
     if (state.workSelectedId) {
       const still = selectedWorkRequest();
@@ -5879,7 +6013,7 @@ async function loadWorkRequests() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    showWorkError(error, "读取任务");
+    failureNotes.show(failure, error, "读取任务");
   }
 }
 
@@ -5970,6 +6104,7 @@ function renderWorkDetail(request) {
 }
 
 async function selectWorkRequest(requestId) {
+  const failure = failureNotes.begin(elements.workError, "selectWorkRequest");
   const project = state.workProject;
   if (!project) return;
   state.workSelectedId = requestId;
@@ -5980,12 +6115,12 @@ async function selectWorkRequest(requestId) {
       ROUTES.requestDetail(project.projectId, requestId)
     );
     if (!panelReadIsCurrent(token)) return;
-    elements.workError.hidden = true;
+    failureNotes.clear(failure);
     renderWorkDetail(payload.request);
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    showWorkError(error, "读取任务详情");
+    failureNotes.show(failure, error, "读取任务详情");
   }
 }
 
@@ -5997,11 +6132,12 @@ function linesOf(element) {
 }
 
 async function createWorkRequest() {
+  const failure = failureNotes.begin(elements.workError, "createWorkRequest");
   const project = state.workProject;
   const context = state.context;
   if (!project) return;
   if (!context || state.contextProjectId !== project.projectId) {
-    showWorkError(
+    failureNotes.show(failure,
       { code: "missing-dependency", message: "还没有上下文选择。" },
       "建立任务"
     );
@@ -6043,18 +6179,19 @@ async function createWorkRequest() {
       }
     );
     if (state.workProject !== project) return;
-    elements.workError.hidden = true;
+    failureNotes.clear(failure);
     state.workSelectedId = payload.result.requestId;
     await loadWorkRequests();
     announce("已建立任务请求，等待确认发送范围。");
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (state.workProject !== project) return;
-    showWorkError(error, "建立任务");
+    failureNotes.show(failure, error, "建立任务");
   }
 }
 
 async function workVerb(verb, body) {
+  const failure = failureNotes.begin(elements.workError, `work-${verb}`);
   const project = state.workProject;
   const request = selectedWorkRequest();
   if (!project || !request) return;
@@ -6095,7 +6232,7 @@ async function workVerb(verb, body) {
     if (state.workProject !== project || state.workSelectedId !== requestId) {
       return payload;
     }
-    elements.workError.hidden = true;
+    failureNotes.clear(failure);
     await loadWorkRequests();
     announce(`已提交 ${verb}。`);
     return payload;
@@ -6104,7 +6241,7 @@ async function workVerb(verb, body) {
     if (state.workProject !== project || state.workSelectedId !== requestId) {
       return null;
     }
-    showWorkError(error, `提交 ${verb}`);
+    failureNotes.show(failure, error, `提交 ${verb}`);
     return null;
   }
 }
@@ -6153,6 +6290,7 @@ elements.workRetry.addEventListener("click", retryWork);
 elements.workReject.addEventListener("click", rejectWork);
 elements.workCopyHandoff.addEventListener("click", copyHandoff);
 elements.workClose.addEventListener("click", () => {
+  failureNotes.dismiss(elements.workPanel);
   invalidatePanel(elements.workPanel);
   elements.workPanel.hidden = true;
   restorePanelTrigger();
@@ -6164,10 +6302,7 @@ elements.workClose.addEventListener("click", () => {
 
 // -- original owner facts, confirmations, backflow (WB-11) --------------
 
-function showOwnerError(error, action) {
-  elements.ownerError.hidden = false;
-  elements.ownerError.textContent = describeFailure(error, action);
-}
+
 
 async function openOwner(project) {
   state.ownerProject = project;
@@ -6181,7 +6316,6 @@ async function openOwner(project) {
   elements.ownerEvidence.textContent = "";
   elements.ownerFindings.textContent = "";
   elements.ownerConfirmations.textContent = "";
-  elements.ownerError.hidden = true;
   elements.ownerPanel.hidden = false;
   focusIntoPanel(elements.ownerHeading);
   await loadOwnerRuns();
@@ -6192,6 +6326,7 @@ async function openOwner(project) {
 }
 
 async function loadOwnerRuns() {
+  const failure = failureNotes.begin(elements.ownerError, "loadOwnerRuns");
   const project = state.ownerProject;
   if (!project) return;
   const scope = readScope(project);
@@ -6212,7 +6347,7 @@ async function loadOwnerRuns() {
       option.disabled = row.state === "unknown";
       elements.ownerRun.appendChild(option);
     }
-    elements.ownerError.hidden = true;
+    failureNotes.clear(failure);
     const readable = state.ownerRuns.find((row) => row.state !== "unknown");
     if (readable) {
       elements.ownerRun.value = readable.runId;
@@ -6229,11 +6364,12 @@ async function loadOwnerRuns() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    showOwnerError(error, "读取 负责方运行");
+    failureNotes.show(failure, error, "读取 负责方运行");
   }
 }
 
 async function loadOwnerRun(runId) {
+  const failure = failureNotes.begin(elements.ownerError, "loadOwnerRun");
   const project = state.ownerProject;
   if (!project) return;
   const scope = readScope(project, runId);
@@ -6243,7 +6379,7 @@ async function loadOwnerRun(runId) {
       `${ROUTES.project(project.projectId)}/runs/${encodeURIComponent(runId)}`
     );
     if (!panelReadIsCurrent(token)) return;
-    elements.ownerError.hidden = true;
+    failureNotes.clear(failure);
     renderOwnerRun(payload);
   } catch (error) {
     if (handleSessionFailure(error)) return;
@@ -6251,7 +6387,7 @@ async function loadOwnerRun(runId) {
     elements.ownerCriteria.textContent = "";
     elements.ownerEvidence.textContent = "";
     elements.ownerFindings.textContent = "";
-    showOwnerError(error, "读取 负责方投影");
+    failureNotes.show(failure, error, "读取 负责方投影");
   }
 }
 
@@ -6320,6 +6456,7 @@ function renderOwnerRun(run) {
 }
 
 async function confirmOwnerObject(runId, objectType, objectId, sourceHash) {
+  const failure = failureNotes.begin(elements.ownerError, "confirmOwnerObject");
   const project = state.ownerProject;
   if (!project || !sourceHash) return;
   const note = await askText("确认说明（可选）", "");
@@ -6342,18 +6479,19 @@ async function confirmOwnerObject(runId, objectType, objectId, sourceHash) {
       },
     });
     if (state.ownerProject !== project) return;
-    elements.ownerError.hidden = true;
+    failureNotes.clear(failure);
     await loadOwnerRun(runId);
     await loadOwnerConfirmations();
     announce("已记录人工确认（绑定当前对象 hash）。");
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (state.ownerProject !== project) return;
-    showOwnerError(error, "记录确认");
+    failureNotes.show(failure, error, "记录确认");
   }
 }
 
 async function backflowOwnerObject(runId, objectType, objectId) {
+  const failure = failureNotes.begin(elements.ownerError, "backflowOwnerObject");
   const project = state.ownerProject;
   if (!project) return;
   const name = await askText("回流候选名称", `${objectId} 候选`);
@@ -6378,18 +6516,19 @@ async function backflowOwnerObject(runId, objectType, objectId) {
       }
     );
     if (state.ownerProject !== project) return;
-    elements.ownerError.hidden = true;
+    failureNotes.clear(failure);
     announce(
       `已创建回流候选 ${payload.result.assetId}（草稿，需补全后发布；原 run 判据不变）。`
     );
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (state.ownerProject !== project) return;
-    showOwnerError(error, "回流候选");
+    failureNotes.show(failure, error, "回流候选");
   }
 }
 
 async function loadOwnerConfirmations() {
+  const failure = failureNotes.begin(elements.ownerError, "loadOwnerConfirmations");
   const project = state.ownerProject;
   if (!project) return;
   const scope = readScope(project);
@@ -6401,6 +6540,7 @@ async function loadOwnerConfirmations() {
       `${ROUTES.project(project.projectId)}/confirmations`
     );
     if (!panelReadIsCurrent(token)) return;
+    failureNotes.clear(failure);
     elements.ownerConfirmations.textContent = "";
     if ((payload.confirmations || []).length === 0) {
       const item = document.createElement("li");
@@ -6418,13 +6558,14 @@ async function loadOwnerConfirmations() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    showOwnerError(error, "读取确认记录");
+    failureNotes.show(failure, error, "读取确认记录");
   }
 }
 
 elements.ownerRun.addEventListener("change", () => loadOwnerRun(elements.ownerRun.value));
 elements.ownerReload.addEventListener("click", () => loadOwnerRuns());
 elements.ownerClose.addEventListener("click", () => {
+  failureNotes.dismiss(elements.ownerPanel);
   invalidatePanel(elements.ownerPanel);
   elements.ownerPanel.hidden = true;
   restorePanelTrigger();
@@ -6441,10 +6582,7 @@ const LIFE_STATE_LABELS = {
   trashed: "回收站",
 };
 
-function showLifeError(error, action) {
-  elements.lifeError.hidden = false;
-  elements.lifeError.textContent = describeFailure(error, action);
-}
+
 
 async function openLifecycle(project) {
   state.lifeProject = project;
@@ -6452,7 +6590,6 @@ async function openLifecycle(project) {
   elements.lifeHeading.textContent = `生命周期与回收站 · ${project.name}`;
   elements.lifeScope.textContent =
     `项目：${project.name} · 目录：${project.canonicalPath}`;
-  elements.lifeError.hidden = true;
   elements.lifeDetail.hidden = true;
   // 面板在读取返回前已经可见；旧项目的资产行与计数不能留在这段窗口里。
   elements.lifeList.textContent = "";
@@ -6467,6 +6604,7 @@ async function openLifecycle(project) {
 }
 
 async function loadLifecycle() {
+  const failure = failureNotes.begin(elements.lifeError, "loadLifecycle");
   const project = state.lifeProject;
   if (!project) return;
   // 过滤条件变化会在上一次请求仍在途时再次触发；只有这个过滤条件的最新
@@ -6481,7 +6619,7 @@ async function loadLifecycle() {
     );
     if (!panelReadIsCurrent(token)) return;
     state.lifeData = payload;
-    elements.lifeError.hidden = true;
+    failureNotes.clear(failure);
     elements.lifeProjectNote.textContent = payload.projectArchived
       ? "项目已归档：仍可查看与恢复其资产。"
       : `已发布 ${payload.counts.published} · 归档 ${payload.counts.archived} · ` +
@@ -6490,7 +6628,7 @@ async function loadLifecycle() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    showLifeError(error, "读取生命周期");
+    failureNotes.show(failure, error, "读取生命周期");
   }
 }
 
@@ -6527,6 +6665,7 @@ function renderLifeList() {
 // what to keep -- the project, its pages, its schemes, and its runs. Each
 // stays owned by its own service; this only names them together.
 async function loadArchiveOverview() {
+  const failure = failureNotes.begin(elements.lifeError, "loadArchiveOverview");
   const project = state.lifeProject;
   if (!project) return;
   const scope = readScope(project);
@@ -6536,6 +6675,7 @@ async function loadArchiveOverview() {
       `${ROUTES.project(project.projectId)}/archive-overview`
     );
     if (!panelReadIsCurrent(token)) return;
+    failureNotes.clear(failure);
     renderArchiveOverview(payload);
     elements.lifeOverviewNote.textContent =
       `项目：${payload.project.name}${payload.project.archived ? "（已归档）" : ""} · ` +
@@ -6545,7 +6685,7 @@ async function loadArchiveOverview() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    showLifeError(error, "载入归档总览");
+    failureNotes.show(failure, error, "载入归档总览");
   }
 }
 
@@ -6599,6 +6739,7 @@ function selectLifeAsset(asset) {
 // 返回值表示这次操作在完成时仍属于页面当前的生命周期上下文；调用方只有
 // 在它为真时才能清理详情或选择。
 async function lifeVerb(verb, body) {
+  const failure = failureNotes.begin(elements.lifeError, `life-${verb}`);
   const project = state.lifeProject;
   const asset = state.lifeSelected;
   if (!project || !asset) return false;
@@ -6624,7 +6765,7 @@ async function lifeVerb(verb, body) {
     ) {
       return false;
     }
-    elements.lifeError.hidden = true;
+    failureNotes.clear(failure);
     // A transition advanced this asset's counter, so the cached selection is
     // stale. Re-select the same asset from the refreshed list before the next
     // verb, or that verb would be refused as a stale-counter conflict.
@@ -6649,12 +6790,13 @@ async function lifeVerb(verb, body) {
   } catch (error) {
     if (handleSessionFailure(error)) return false;
     if (state.lifeProject !== project) return false;
-    showLifeError(error, verb);
+    failureNotes.show(failure, error, verb);
     return false;
   }
 }
 
 async function loadLifeReferences() {
+  const failure = failureNotes.begin(elements.lifeError, "loadLifeReferences");
   const project = state.lifeProject;
   const asset = state.lifeSelected;
   if (!project || !asset) return;
@@ -6665,7 +6807,7 @@ async function loadLifeReferences() {
       ROUTES.assetReferences(project.projectId, asset.assetId)
     );
     if (!panelReadIsCurrent(token)) return;
-    elements.lifeError.hidden = true;
+    failureNotes.clear(failure);
     state.lifeRefReport = report;
     elements.lifeRefsNote.textContent =
       `实例 ${report.instances.length} · 依赖方 ${report.dependents.length} · ` +
@@ -6702,7 +6844,7 @@ async function loadLifeReferences() {
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (!panelReadIsCurrent(token)) return;
-    showLifeError(error, "读取引用影响");
+    failureNotes.show(failure, error, "读取引用影响");
   }
 }
 
@@ -6745,6 +6887,7 @@ function cancelHardDeleteLifeAsset() {
 }
 
 async function projectArchive(archived) {
+  const failure = failureNotes.begin(elements.lifeError, `archive-${archived}`);
   const project = state.lifeProject;
   if (!project) return;
   const verb = archived ? "project-archive" : "project-unarchive";
@@ -6756,13 +6899,13 @@ async function projectArchive(archived) {
       },
     });
     if (state.lifeProject !== project) return;
-    elements.lifeError.hidden = true;
+    failureNotes.clear(failure);
     await loadLifecycle();
     announce(archived ? "项目已归档。" : "项目已取消归档。");
   } catch (error) {
     if (handleSessionFailure(error)) return;
     if (state.lifeProject !== project) return;
-    showLifeError(error, verb);
+    failureNotes.show(failure, error, verb);
   }
 }
 
@@ -6801,6 +6944,7 @@ elements.lifeOverviewLoad.addEventListener("click", () => loadArchiveOverview())
 elements.lifeProjectArchive.addEventListener("click", () => projectArchive(true));
 elements.lifeProjectUnarchive.addEventListener("click", () => projectArchive(false));
 elements.lifeClose.addEventListener("click", () => {
+  failureNotes.dismiss(elements.lifePanel);
   invalidatePanel(elements.lifePanel);
   elements.lifePanel.hidden = true;
   restorePanelTrigger();
@@ -6810,10 +6954,7 @@ elements.lifeClose.addEventListener("click", () => {
 
 // -- settings: consistency backup, verify, restore (WB-13) --------------
 
-function showSettingsError(error, action) {
-  elements.settingsError.hidden = false;
-  elements.settingsError.textContent = describeFailure(error, action);
-}
+
 
 async function openSettings() {
   // 会话失效后设置里的备份/恢复也需要同一个会话；它不是本页可重开的
@@ -6822,7 +6963,6 @@ async function openSettings() {
     elements.sessionError.focus();
     return;
   }
-  elements.settingsError.hidden = true;
   elements.settingsPanel.hidden = false;
   // This panel has no heading element reference; the panel itself is the
   // labelled focus target (aria-labelledby="settings-heading").
@@ -6847,6 +6987,7 @@ function renderDiagnostics() {
 }
 
 async function loadBlobIntegrity() {
+  const failure = failureNotes.begin(elements.settingsError, "loadBlobIntegrity");
   // R14: the startup check reports missing referenced content. The status
   // route is the only place it is published, so the panel reads it there
   // instead of leaving the fact to an API client.
@@ -6854,6 +6995,7 @@ async function loadBlobIntegrity() {
   elements.settingsDiagnostics.appendChild(item);
   try {
     const status = await api(ROUTES.STATUS);
+    failureNotes.clear(failure);
     const integrity = status.blobIntegrity;
     if (!integrity) {
       item.textContent = "内容完整性：服务未报告（本次启动未检查）。";
@@ -6867,11 +7009,13 @@ async function loadBlobIntegrity() {
   } catch (error) {
     if (handleSessionFailure(error, { global: true })) return;
     if (state.sessionFailed) return;
-    item.textContent = describeFailure(error, "读取内容完整性");
+    item.remove();
+    failureNotes.show(failure, error, "读取内容完整性");
   }
 }
 
 async function createBackup() {
+  const failure = failureNotes.begin(elements.settingsError, "createBackup");
   const destination = elements.backupDest.value.trim();
   try {
     const payload = await api(ROUTES.BACKUP, {
@@ -6882,7 +7026,7 @@ async function createBackup() {
         ...(destination ? { destination } : {}),
       },
     });
-    elements.settingsError.hidden = true;
+    failureNotes.clear(failure);
     const result = payload.result;
     elements.backupNote.textContent =
       `已创建备份：${result.path} · schema v${result.schemaVersion} · ` +
@@ -6895,16 +7039,17 @@ async function createBackup() {
   } catch (error) {
     if (handleSessionFailure(error, { global: true })) return;
     if (state.sessionFailed) return;
-    showSettingsError(error, "创建备份");
+    failureNotes.show(failure, error, "创建备份");
   }
 }
 
 async function verifyBackup() {
+  const failure = failureNotes.begin(elements.settingsError, "verifyBackup");
   const path = elements.backupVerifyPath.value.trim();
   if (!path) return;
   try {
     const report = await api(ROUTES.backupPath(path));
-    elements.settingsError.hidden = true;
+    failureNotes.clear(failure);
     elements.backupVerifyNote.textContent =
       `校验通过 · schema v${report.schemaVersion} · blob ${report.blobCount} · ` +
       `含凭证：${report.containsCredentials ? "是" : "否"}`;
@@ -6913,11 +7058,12 @@ async function verifyBackup() {
     if (handleSessionFailure(error, { global: true })) return;
     if (state.sessionFailed) return;
     elements.backupVerifyNote.textContent = "";
-    showSettingsError(error, "校验备份");
+    failureNotes.show(failure, error, "校验备份");
   }
 }
 
 async function restoreBackup() {
+  const failure = failureNotes.begin(elements.settingsError, "restoreBackup");
   const path = elements.restorePath.value.trim();
   const target = elements.restoreTarget.value.trim();
   if (!path || !target) {
@@ -6934,7 +7080,7 @@ async function restoreBackup() {
         target,
       },
     });
-    elements.settingsError.hidden = true;
+    failureNotes.clear(failure);
     const result = payload.result;
     elements.restoreNote.textContent =
       `已恢复到 ${result.restoredDataDir} · schema v${result.schemaVersion} · ` +
@@ -6946,7 +7092,7 @@ async function restoreBackup() {
     if (handleSessionFailure(error, { global: true })) return;
     if (state.sessionFailed) return;
     elements.restoreNote.textContent = "";
-    showSettingsError(error, "恢复备份");
+    failureNotes.show(failure, error, "恢复备份");
   }
 }
 
@@ -6979,6 +7125,7 @@ elements.backupCreate.addEventListener("click", createBackup);
 elements.backupVerify.addEventListener("click", verifyBackup);
 elements.restoreRun.addEventListener("click", restoreBackup);
 elements.settingsClose.addEventListener("click", () => {
+  failureNotes.dismiss(elements.settingsPanel);
   invalidatePanel(elements.settingsPanel);
   elements.settingsPanel.hidden = true;
   restorePanelTrigger();
