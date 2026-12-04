@@ -8178,8 +8178,11 @@ class FailureExplanationJourneyTest(unittest.TestCase):
             self.page.locator(".reject-button").click()
         self.assertEqual(rejected.value.status, 200)
         # The second Beta reject is only there to flush Alpha's; cancel its
-        # undo window so the test leaves no request behind.
-        self.page.locator("#proposals-undo-button").click()
+        # undo window when it is still open so the test leaves no timer behind.
+        # A loaded host can let that window expire on its own first.
+        undo_button = self.page.locator("#proposals-undo-button")
+        if undo_button.is_visible():
+            undo_button.click()
         self._settle()
         expect(self.page.locator("#workspace-title")).to_have_text("Beta")
         expect(error).to_contain_text("beta-reject-failed")
