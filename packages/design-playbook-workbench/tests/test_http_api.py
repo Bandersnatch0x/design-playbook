@@ -402,6 +402,89 @@ class TransportPolicyTest(unittest.TestCase):
         # as a live fact.
         self.assertTrue(integrity["checkedAt"])
 
+    def test_project_list_refuses_a_query_string(self) -> None:
+        response = http_request(
+            self.h.runtime, "/api/v1/projects?limit=1", token=self.h.token
+        )
+        self.assertEqual(response.status, 400)
+        self.assertEqual(response.error_code, "invalid-input")
+
+    def test_probe_exclude_id_must_be_a_string(self) -> None:
+        directory = self.h.make_directory("probe-exclude")
+        response = http_request(
+            self.h.runtime,
+            "/api/v1/projects/probe",
+            method="POST",
+            body={"path": str(directory), "excludeProjectId": 123},
+            token=self.h.token,
+            origin=self.h.runtime.origin,
+        )
+        self.assertEqual(response.status, 400)
+        self.assertEqual(response.error_code, "invalid-input")
+
+
+class RawTransportTest(unittest.TestCase):
+    """Framing-level refusals happen before any credential is considered."""
+
+    def setUp(self) -> None:
+        self.h = WorkbenchHarness()
+        self.addCleanup(self.h.stop)
+
+    def _raw(self, payload: bytes) -> tuple[int, str]:
+        import socket
+
+        port = self.h.runtime.server.port
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as connection:
+            connection.sendall(payload)
+            chunks = []
+            while True:
+                data = connection.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+        response = b"".join(chunks).decode("iso-8859-1")
+        return int(response.split(" ", 2)[1]), response
+
+    def _host(self) -> bytes:
+        return self.h.runtime.origin.split("//", 1)[1].encode("ascii")
+
+    def test_duplicate_content_length_is_refused(self) -> None:
+        status, response = self._raw(
+            b"POST /api/v1/projects/probe HTTP/1.1\r\n"
+            b"Host: " + self._host() + b"\r\n"
+            b"Content-Length: 2\r\n"
+            b"Content-Length: 3\r\n"
+            b"\r\n{}"
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("invalid-input", response)
+
+    def test_negative_content_length_is_refused(self) -> None:
+        status, response = self._raw(
+            b"POST /api/v1/projects/probe HTTP/1.1\r\n"
+            b"Host: " + self._host() + b"\r\n"
+            b"Content-Length: -1\r\n\r\n"
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("invalid-input", response)
+
+    def test_transfer_encoding_is_refused(self) -> None:
+        status, response = self._raw(
+            b"POST /api/v1/projects/probe HTTP/1.1\r\n"
+            b"Host: " + self._host() + b"\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        self.assertEqual(status, 413)
+        self.assertIn("request-too-large", response)
+
+    def test_an_unimplemented_method_is_shaped_as_method_not_allowed(self) -> None:
+        status, response = self._raw(
+            b"BREW /api/v1/projects HTTP/1.1\r\n"
+            b"Host: " + self._host() + b"\r\n\r\n"
+        )
+        self.assertEqual(status, 405)
+        self.assertIn("Allow: GET, HEAD", response)
+
 
 class RejectionLeakTest(unittest.TestCase):
     def setUp(self) -> None:

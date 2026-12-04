@@ -208,6 +208,44 @@ class PreviewOriginHttpTest(unittest.TestCase):
         allowed = self.h.import_assets(self.project_id, ["notes.md"])
         self.assertEqual(allowed.status, 200, allowed.text)
 
+    def test_a_media_type_outside_the_allowlist_falls_back_to_text(self) -> None:
+        base = self._preview_url(self.page_asset, "static").split("?type=", 1)[0]
+        status, headers, body = self._raw_get(
+            base + "?type=application/x-not-allowed"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
+        self.assertIn(b"Carrier", body)
+
+    def test_head_requests_carry_no_body_on_serve_or_reject(self) -> None:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        served = urllib.request.Request(
+            self._preview_url(self.page_asset, "static"), method="HEAD"
+        )
+        with opener.open(served, timeout=15) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.read(), b"")
+        rejected = urllib.request.Request(
+            self.h.preview_origin + PREVIEW_PATH_PREFIX + "not-a-hash/static",
+            method="HEAD",
+        )
+        try:
+            with opener.open(rejected, timeout=15) as response:
+                status, body = response.status, response.read()
+        except urllib.error.HTTPError as error:
+            status, body = error.code, error.read()
+        self.assertEqual(status, 404)
+        self.assertEqual(body, b"")
+
+
+class PreviewMediaTypeTest(unittest.TestCase):
+    def test_an_unknown_or_non_string_media_type_falls_back_to_text(self) -> None:
+        from design_playbook_workbench.preview import preview_media_type
+
+        for candidate in (None, 123, "application/x-not-allowed", ""):
+            with self.subTest(candidate=candidate):
+                self.assertEqual(preview_media_type(candidate), "text/plain")
+
 
 class PreviewBrowserTest(unittest.TestCase):
     # Chromium is launched per class, not at module scope: PreviewOriginHttpTest
