@@ -328,6 +328,43 @@ class GovernanceLogTests(unittest.TestCase):
         errors = rg.validate_governance_events(events)
         self.assertTrue(any("six criteria" in error for error in errors))
 
+    def test_machine_enforced_promotion_requires_admission_records(self) -> None:
+        events = json.loads(json.dumps(self.EVENTS))
+        del events[3]["criteria"]["perturbation"]
+        errors = rg.validate_governance_events(events)
+        self.assertTrue(any("admission records" in error for error in errors))
+
+    def test_contradicted_perturbation_rejected(self) -> None:
+        events = json.loads(json.dumps(self.EVENTS))
+        criteria = events[3]["criteria"]
+        criteria["perturbation"] = criteria["perturbation"].replace(
+            "result: confirmed", "result: contradicted")
+        errors = rg.validate_governance_events(events)
+        self.assertTrue(any("perturbation.result" in error for error in errors))
+
+    def test_short_stability_rejected(self) -> None:
+        events = json.loads(json.dumps(self.EVENTS))
+        criteria = events[3]["criteria"]
+        criteria["stability"] = criteria["stability"].replace(
+            "repeats: 3", "repeats: 2")
+        errors = rg.validate_governance_events(events)
+        self.assertTrue(any("stability.repeats" in error for error in errors))
+
+    def test_unstable_verdict_rejected(self) -> None:
+        events = json.loads(json.dumps(self.EVENTS))
+        criteria = events[3]["criteria"]
+        criteria["stability"] = criteria["stability"].replace(
+            "disagreements: 0", "disagreements: 1")
+        errors = rg.validate_governance_events(events)
+        self.assertTrue(any("stability.disagreements" in error
+                            for error in errors))
+
+    def test_advisory_promotion_skips_admission_records(self) -> None:
+        events = json.loads(json.dumps(self.EVENTS))
+        events[2]["criteria"].pop("perturbation", None)
+        events[2]["criteria"].pop("stability", None)
+        self.assertEqual(rg.validate_governance_events(events), [])
+
     def test_advisory_promotion_requires_the_weak_panel(self) -> None:
         events = json.loads(json.dumps(self.EVENTS))
         del events[2]["criteria"]["fp_cost"]
