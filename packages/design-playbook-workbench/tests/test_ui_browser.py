@@ -7764,6 +7764,482 @@ class WorkspaceNavigationOwnershipTest(unittest.TestCase):
 
 
 
+class FailureExplanationJourneyTest(unittest.TestCase):
+    """T-170：从真实入口验证失败说明的归属、时效与页面内存生命周期。"""
+
+    def setUp(self) -> None:
+        self.h = WorkbenchHarness(consume_bootstrap=False)
+        self.addCleanup(self.h.stop)
+        self.page = _BROWSER.new_page(viewport={"width": 1440, "height": 1200})
+        self.addCleanup(self.page.close)
+        self.projects = {}
+        for name in ("Alpha", "Beta"):
+            directory = self.h.make_directory("t170-" + name.lower())
+            (directory / "brand.md").write_text("# Brand\n", encoding="utf-8")
+            registered = self.h.register(directory, name=name)
+            assert registered.status == 200, registered.text
+            project_id = registered.json["result"]["projectId"]
+            assert self.h.grant(project_id, ["read", "write"], expected_counter=0).status == 200
+            assert self.h.import_assets(project_id, ["brand.md"]).status == 200
+            self.projects[name] = project_id
+        self.page.goto(self.h.runtime.bootstrap_url)
+        expect(self.page.locator("#session-state")).to_contain_text("会话有效")
+        expect(self.page.locator("#project-rows tr")).to_have_count(2)
+        self._open_assets("Alpha")
+
+    def _row(self, name: str):
+        return self.page.locator("#project-rows tr", has_text=name)
+
+    def _open_assets(self, name: str) -> None:
+        row_action(self._row(name), "assets").click()
+        expect(self.page.locator("#workspace-title")).to_have_text(name)
+        expect(self.page.locator("#asset-items .asset-select")).to_have_count(1)
+
+    def _refuse(self, pattern: str, message: str) -> None:
+        self.page.route(pattern, lambda route: route.fulfill(
+            status=500, json={"error": {"code": "internal", "message": message}},
+        ))
+
+    def _preview_failure(self, message: str = "preview-failed") -> str:
+        self.page.locator("#asset-items .asset-select").first.click()
+        expect(self.page.locator("#asset-detail")).to_be_visible()
+        pattern = "**/api/v1/projects/*/assets/*/preview"
+        self._refuse(pattern, message)
+        self.page.click("#asset-preview-static")
+        expect(self.page.locator("#assets-error")).to_contain_text(message)
+        return pattern
+
+    def _settle(self) -> None:
+        self.page.evaluate("""() => new Promise(resolve => {
+          requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 0)));
+        })""")
+
+    def test_new_same_operation_failure_replaces_the_old_one(self) -> None:
+        pattern = self._preview_failure("first-preview")
+        self.page.unroute(pattern)
+        self._refuse(pattern, "second-preview")
+        self.page.click("#asset-preview-static")
+        error = self.page.locator("#assets-error")
+        expect(error).to_contain_text("second-preview")
+        expect(error).not_to_contain_text("first-preview")
+        expect(self.page.locator("#assets-panel .error-text:visible")).to_have_count(1)
+        self.page.unroute(pattern)
+        self.page.click("#asset-preview-static")
+        expect(self.page.locator("#asset-preview-frame")).to_be_visible()
+        expect(error).to_be_hidden()
+
+    def test_unrelated_asset_read_does_not_clear_preview_failure(self) -> None:
+        self._preview_failure()
+        with self.page.expect_response(lambda r: "/assets" in r.url and r.request.method == "GET"):
+            self.page.click("#assets-search-button")
+        self._settle()
+        expect(self.page.locator("#assets-error")).to_contain_text("preview-failed")
+        expect(self.page.locator("#assets-error")).to_be_visible()
+
+    def test_automatic_navigation_hides_and_restores_the_project_failure(self) -> None:
+        self._preview_failure()
+        self._row("Beta").locator(".open-button").click()
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(self.page.locator("#assets-error")).to_be_hidden()
+        self._open_assets("Beta")
+        expect(self.page.locator("#assets-error")).to_be_hidden()
+        self._open_assets("Alpha")
+        expect(self.page.locator("#assets-error")).to_contain_text("preview-failed")
+        expect(self.page.locator("#assets-error")).to_be_visible()
+
+    def test_explicit_panel_close_clears_only_its_failure(self) -> None:
+        self._preview_failure()
+        self.page.click("#settings-open")
+        self._refuse("**/api/v1/backup?*", "verify-kept")
+        self.page.fill("#backup-verify-path", "missing.zip")
+        self.page.click("#backup-verify")
+        expect(self.page.locator("#settings-error")).to_contain_text("verify-kept")
+        self.page.click("#ws-assets")
+        expect(self.page.locator("#assets-error")).to_be_visible()
+        self.page.click("#assets-close")
+        self._open_assets("Alpha")
+        expect(self.page.locator("#assets-error")).to_be_hidden()
+        self.page.click("#settings-open")
+        expect(self.page.locator("#settings-error")).to_contain_text("verify-kept")
+        expect(self.page.locator("#settings-error")).to_be_visible()
+        self.page.click("#settings-close")
+        self.page.click("#settings-open")
+        expect(self.page.locator("#settings-error")).to_be_hidden()
+
+    def test_global_setting_failure_survives_a_project_change(self) -> None:
+        self.page.click("#settings-open")
+        self._refuse("**/api/v1/backup?*", "global-verify")
+        self.page.fill("#backup-verify-path", "missing.zip")
+        self.page.click("#backup-verify")
+        expect(self.page.locator("#settings-error")).to_contain_text("global-verify")
+        self._open_assets("Beta")
+        self.page.click("#settings-open")
+        expect(self.page.locator("#settings-error")).to_be_visible()
+        expect(self.page.locator("#settings-error")).to_contain_text("global-verify")
+
+    def test_unrelated_backup_success_does_not_clear_verify_failure(self) -> None:
+        self.page.click("#settings-open")
+        self.page.fill("#backup-verify-path", str(self.h.base / "missing.zip"))
+        self.page.click("#backup-verify")
+        error = self.page.locator("#settings-error")
+        expect(error).to_be_visible()
+        expect(error).to_contain_text("校验备份失败")
+        original = error.inner_text()
+        destination = self.h.base / "real-backup.zip"
+        self.page.fill("#backup-dest", str(destination))
+        self.page.click("#backup-create")
+        expect(self.page.locator("#backup-note")).to_contain_text("已创建备份")
+        self.assertTrue(destination.is_file())
+        expect(error).to_be_visible()
+        expect(error).to_have_text(original)
+        self.page.click("#backup-verify")
+        expect(self.page.locator("#backup-verify-note")).to_contain_text("校验通过")
+        expect(error).to_be_hidden()
+
+    def test_newest_panel_failure_wins_and_success_restores_the_other_record(self) -> None:
+        self.page.click("#settings-open")
+        destination = self.h.base / "good.zip"
+        self.page.fill("#backup-dest", str(destination))
+        self.page.click("#backup-create")
+        expect(self.page.locator("#backup-note")).to_contain_text("已创建备份")
+        self._refuse("**/api/v1/backup?*", "verify-older")
+        self.page.click("#backup-verify")
+        expect(self.page.locator("#settings-error")).to_contain_text("verify-older")
+        self._refuse("**/api/v1/backup", "create-newer")
+        self.page.click("#backup-create")
+        error = self.page.locator("#settings-error")
+        expect(error).to_contain_text("create-newer")
+        expect(error).not_to_contain_text("verify-older")
+        expect(self.page.locator("#settings-panel .error-text:visible")).to_have_count(1)
+        self.page.unroute("**/api/v1/backup")
+        self.page.fill("#backup-dest", str(self.h.base / "second.zip"))
+        self.page.click("#backup-create")
+        expect(self.page.locator("#backup-note")).to_contain_text("second.zip")
+        expect(error).to_contain_text("verify-older")
+        expect(error).to_be_visible()
+
+    def test_late_read_success_and_failure_cannot_replace_a_newer_failure(self) -> None:
+        alpha = self.projects["Alpha"]
+        pattern = f"**/api/v1/projects/{alpha}/assets*"
+        for late_failure in (False, True):
+            with self.subTest(late_failure=late_failure):
+                held = []
+                def respond(route: Route) -> None:
+                    if not held:
+                        held.append((route, route.fetch()))
+                    else:
+                        route.fulfill(status=500, json={"error": {
+                            "code": "internal", "message": "newer-list-failure",
+                        }})
+                self.page.route(pattern, respond)
+                with self.page.expect_request(lambda r: "/assets" in r.url and r.method == "GET"):
+                    self.page.click("#assets-search-button")
+                self.page.wait_for_function("() => document.querySelector('#assets-panel').hidden === false")
+                # 第二次 UI 检索发出后才交付旧响应，不靠固定等待制造次序。
+                self.page.click("#assets-search-button")
+                expect(self.page.locator("#assets-error")).to_contain_text("newer-list-failure")
+                self.assertEqual(len(held), 1)
+                with self.page.expect_response(lambda r: "/assets" in r.url):
+                    if late_failure:
+                        held[0][0].fulfill(status=500, json={"error": {
+                            "code": "internal", "message": "obsolete-list-failure",
+                        }})
+                    else:
+                        held[0][0].fulfill(response=held[0][1])
+                self._settle()
+                expect(self.page.locator("#assets-error")).to_contain_text("newer-list-failure")
+                expect(self.page.locator("#assets-error")).not_to_contain_text("obsolete-list-failure")
+                self.page.unroute(pattern)
+
+    def test_diagnostic_failure_uses_the_same_settings_display_owner(self) -> None:
+        self._refuse("**/api/v1/status", "integrity-older")
+        self.page.click("#settings-open")
+        error = self.page.locator("#settings-error")
+        expect(error).to_contain_text("读取内容完整性失败")
+        self.page.fill("#backup-verify-path", str(self.h.base / "missing.zip"))
+        self.page.click("#backup-verify")
+        expect(error).to_contain_text("校验备份失败")
+        self.assertNotIn("integrity-older", self.page.locator("#settings-panel").inner_text())
+        self.page.fill("#backup-dest", str(self.h.base / "diagnostic.zip"))
+        self.page.click("#backup-create")
+        expect(self.page.locator("#backup-note")).to_contain_text("已创建备份")
+        self.page.click("#backup-verify")
+        expect(self.page.locator("#backup-verify-note")).to_contain_text("校验通过")
+        expect(error).to_contain_text("integrity-older")
+        expect(self.page.locator("#settings-panel .error-text:visible")).to_have_count(1)
+
+    def test_document_save_failure_survives_a_successful_instance_render(self) -> None:
+        self.page.click("#create-component")
+        expect(self.page.locator("#document-validation")).to_contain_text("校验通过")
+        definition = json.loads(self.page.input_value("#document-text"))
+        definition["props"] = [{"name": "tone", "type": "colour"}]
+        self.page.fill("#document-text", json.dumps(definition))
+        self.page.click("#document-save")
+        error = self.page.locator("#document-error")
+        expect(error).to_contain_text("保存文档草稿失败")
+        original = error.inner_text()
+        self.page.click("#instance-render")
+        expect(self.page.locator("#instance-note")).to_contain_text("组件源码未执行")
+        expect(error).to_be_visible()
+        expect(error).to_have_text(original)
+        # 失败后的既有重读已经恢复合法定义，只有同一保存再次成功才清说明。
+        self.page.click("#document-save")
+        expect(self.page.locator("#document-status")).to_contain_text("草稿已保存")
+        expect(error).to_be_hidden()
+
+    def test_another_projects_success_does_not_clear_a_project_action_failure(self) -> None:
+        alpha = self.projects["Alpha"]
+        self._refuse(f"**/api/v1/projects/{alpha}/actions/rename", "alpha-rename-failed")
+        row_action(self._row("Alpha"), "rename").click()
+        answer_dialog(self.page, "Alpha refused")
+        expect(self.page.locator("#list-error")).to_contain_text("alpha-rename-failed")
+        row_action(self._row("Beta"), "rename").click()
+        answer_dialog(self.page, "Beta renamed")
+        expect(self._row("Beta renamed").locator(".project-name")).to_have_text("Beta renamed")
+        expect(self.page.locator("#list-error")).to_contain_text("alpha-rename-failed")
+        expect(self.page.locator("#list-error")).to_be_visible()
+
+    def test_late_setting_results_do_not_clear_or_revive_newer_records(self) -> None:
+        self.page.click("#settings-open")
+        self.page.fill("#backup-dest", str(self.h.base / "valid.zip"))
+        self.page.click("#backup-create")
+        expect(self.page.locator("#backup-note")).to_contain_text("已创建备份")
+        pattern = "**/api/v1/backup?*"
+        for old_fails, new_fails in ((False, True), (True, True), (True, False)):
+            with self.subTest(old_fails=old_fails, new_fails=new_fails):
+                held = []
+                def respond(route: Route) -> None:
+                    if not held:
+                        held.append(route)
+                    elif new_fails:
+                        route.fulfill(status=500, json={"error": {
+                            "code": "internal", "message": "current-verify-failure",
+                        }})
+                    else:
+                        route.continue_()
+                self.page.route(pattern, respond)
+                with self.page.expect_request(lambda r: "/backup?" in r.url):
+                    self.page.click("#backup-verify")
+                with self.page.expect_response(lambda r: "/backup?" in r.url):
+                    self.page.click("#backup-verify")
+                self._settle()
+                error = self.page.locator("#settings-error")
+                if new_fails:
+                    expect(error).to_contain_text("current-verify-failure")
+                else:
+                    expect(self.page.locator("#backup-verify-note")).to_contain_text("校验通过")
+                    expect(error).to_be_hidden()
+                self.assertEqual(len(held), 1)
+                with self.page.expect_response(lambda r: "/backup?" in r.url):
+                    if old_fails:
+                        held[0].fulfill(status=500, json={"error": {
+                            "code": "internal", "message": "obsolete-verify-failure",
+                        }})
+                    else:
+                        held[0].fulfill(response=held[0].fetch())
+                self._settle()
+                if new_fails:
+                    expect(error).to_contain_text("current-verify-failure")
+                    expect(error).to_be_visible()
+                else:
+                    expect(error).to_be_hidden()
+                expect(error).not_to_contain_text("obsolete-verify-failure")
+                self.page.unroute(pattern)
+
+    def _session_failure_before_late_result(self, late_failure: bool) -> None:
+        self._preview_failure()
+        self.page.click("#settings-open")
+        self.page.fill("#backup-verify-path", str(self.h.base / "missing.zip"))
+        self.page.click("#backup-verify")
+        expect(self.page.locator("#settings-error")).to_be_visible()
+        held = []
+        self.page.route("**/api/v1/backup?*", lambda route: held.append(route))
+        with self.page.expect_request(lambda r: "/backup?" in r.url):
+            self.page.click("#backup-verify")
+        self.h.runtime.session.close()
+        self.page.click("#refresh-button")
+        expect(self.page.locator("#session-error")).to_be_focused()
+        expect(self.page.locator("#settings-panel")).to_be_hidden()
+        expect(self.page.locator("#assets-error")).to_be_empty()
+        expect(self.page.locator("#settings-error")).to_be_empty()
+        self.assertEqual(len(held), 1)
+        with self.page.expect_response(lambda r: "/backup?" in r.url):
+            if late_failure:
+                held[0].fulfill(status=500, json={"error": {
+                    "code": "internal", "message": "late-dead-session",
+                }})
+            else:
+                held[0].fulfill(status=200, json={
+                    "schemaVersion": 9, "blobCount": 0, "containsCredentials": False,
+                })
+        self._settle()
+        expect(self.page.locator("#settings-error")).to_be_empty()
+        expect(self.page.locator("#session-error")).to_be_focused()
+        self.page.reload()
+        expect(self.page.locator("#session-error")).to_be_visible()
+        expect(self.page.locator("#assets-error")).to_be_empty()
+        expect(self.page.locator("#settings-error")).to_be_empty()
+
+    def test_session_failure_clears_records_before_a_late_failure(self) -> None:
+        self._session_failure_before_late_result(True)
+
+    def test_session_failure_clears_records_before_a_late_success(self) -> None:
+        self._session_failure_before_late_result(False)
+
+    def test_effective_navigation_failure_survives_an_unrelated_probe(self) -> None:
+        beta = self.projects["Beta"]
+        self._refuse(f"**/api/v1/projects/{beta}/actions/open", "open-failed")
+        self._row("Beta").locator(".open-button").click()
+        expect(self.page.locator("#list-error")).to_contain_text("open-failed")
+        self.page.fill("#project-path", str(self.h.make_directory("probe-ok")))
+        self.page.click("#probe-button")
+        expect(self.page.locator("#candidate")).to_be_visible()
+        expect(self.page.locator("#list-error")).to_contain_text("open-failed")
+        self.page.unroute(f"**/api/v1/projects/{beta}/actions/open")
+        self._row("Beta").locator(".open-button").click()
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(self.page.locator("#list-error")).to_be_hidden()
+
+    def test_cancelled_navigation_keeps_the_accepted_open_failure(self) -> None:
+        registered = self.h.register(self.h.make_directory("t170-gamma"), name="Gamma")
+        self.assertEqual(registered.status, 200, registered.text)
+        gamma = registered.json["result"]["projectId"]
+        self.page.click("#refresh-button")
+        expect(self.page.locator("#project-rows tr")).to_have_count(3)
+        row_action(self._row("Alpha"), "canvas").click()
+        self.page.fill("#canvas-name", "Unsaved Alpha")
+        self.page.click("#canvas-create")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("已保存")
+        self._refuse("**/api/v1/projects/*/actions/canvases/*/commands", "save-refused")
+        self.page.click("#canvas-board-add")
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存失败")
+        beta = self.projects["Beta"]
+        held = []
+        self.page.route(f"**/api/v1/projects/{beta}/actions/open", lambda route: held.append(route))
+        gamma_opens = []
+        self.page.on("request", lambda request: gamma_opens.append(request)
+                     if request.url.endswith(f"/projects/{gamma}/actions/open") else None)
+        with self.page.expect_request(lambda r: r.url.endswith(f"/projects/{beta}/actions/open")):
+            self._row("Beta").locator(".open-button").click()
+            answer_dialog(self.page)
+        self.assertEqual(len(held), 1)
+        self._row("Gamma").locator(".open-button").click()
+        expect(self.page.locator("#dpb-dialog")).to_contain_text("丢弃")
+        self.page.locator("#dpb-dialog .dialog-cancel").click()
+        expect(self.page.locator("#dpb-dialog")).to_have_count(0)
+        self._settle()
+        self.assertEqual(gamma_opens, [])
+        with self.page.expect_response(lambda r: r.url.endswith(f"/projects/{beta}/actions/open")):
+            held[0].fulfill(status=500, json={"error": {
+                "code": "internal", "message": "beta-open-kept",
+            }})
+        expect(self.page.locator("#list-error")).to_contain_text("beta-open-kept")
+        expect(self.page.locator("#list-error")).to_be_visible()
+        expect(self.page.locator("#workspace-title")).to_have_text("Alpha")
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        self.assertEqual(gamma_opens, [])
+
+    def test_delayed_reject_success_keeps_another_projects_failure(self) -> None:
+        for name, project_id in self.projects.items():
+            proposal = self.h.create_proposal(project_id, [{
+                "path": "rejected.txt", "operation": "create", "content": name,
+            }])
+            self.assertEqual(proposal.status, 200, proposal.text)
+        beta = self.projects["Beta"]
+        self._refuse(f"**/api/v1/projects/{beta}/actions/proposals/*/reject", "beta-reject-failed")
+        row_action(self._row("Beta"), "proposals").click()
+        expect(self.page.locator(".proposal-item")).to_have_count(1)
+        with self.page.expect_response(lambda r: r.url.endswith("/reject"), timeout=10000):
+            self.page.locator(".reject-button").click()
+        error = self.page.locator("#proposals-error")
+        expect(error).to_contain_text("beta-reject-failed")
+
+        row_action(self._row("Alpha"), "proposals").click()
+        expect(self.page.locator(".proposal-item")).to_have_count(1)
+        self.page.locator(".reject-button").click()
+        expect(self.page.locator("#proposals-undo")).to_be_visible()
+        alpha = self.projects["Alpha"]
+        with self.page.expect_response(
+            lambda r: f"/projects/{alpha}/actions/proposals/" in r.url and r.url.endswith("/reject"),
+            timeout=10000,
+        ) as rejected:
+            row_action(self._row("Beta"), "proposals").click()
+            expect(error).to_contain_text("beta-reject-failed")
+        self.assertEqual(rejected.value.status, 200)
+        self._settle()
+        expect(self.page.locator("#workspace-title")).to_have_text("Beta")
+        expect(error).to_contain_text("beta-reject-failed")
+        expect(error).to_be_visible()
+        expect(self.page.locator(".proposal-state")).to_have_text("等待授权")
+
+    def test_fork_clears_settled_draft_failures_but_keeps_unrelated_failure(self) -> None:
+        row_action(self._row("Alpha"), "canvas").click()
+        expect(self.page.locator("#canvas-panel")).to_be_visible()
+        self._refuse("**/api/v1/projects/*/canvases/*/snapshot?*", "snapshot-kept")
+        self.page.route("**/api/v1/projects/*/actions/canvases/*/commands", lambda route: route.fulfill(
+            status=409, json={"error": {"code": "conflict", "message": "save-conflict"}},
+        ))
+        for refuse_leave in (False, True):
+            with self.subTest(refuse_leave=refuse_leave):
+                self.page.fill("#canvas-name", f"Original {refuse_leave}")
+                self.page.click("#canvas-create")
+                expect(self.page.locator("#canvas-save-state")).to_contain_text("已保存")
+                self.page.click("#canvas-snapshot")
+                error = self.page.locator("#canvas-error")
+                expect(error).to_contain_text("snapshot-kept")
+                self.page.click("#canvas-board-add")
+                expect(self.page.locator("#canvas-save-state")).to_contain_text("保存冲突")
+                expect(error).to_contain_text("保存冲突")
+                if refuse_leave:
+                    self.page.click("#canvas-reload")
+                    expect(self.page.locator("#dpb-dialog")).to_contain_text("丢弃")
+                    self.page.locator("#dpb-dialog .dialog-cancel").click()
+                    expect(error).to_contain_text("画布编辑未保存")
+                self.page.click("#canvas-fork")
+                answer_dialog(self.page, f"Saved branch {refuse_leave}")
+                expect(self.page.locator("#canvas-select option:checked")).to_have_text(
+                    f"Saved branch {refuse_leave}（2 画板）"
+                )
+                expect(self.page.locator("#canvas-save-state")).to_contain_text("已保存")
+                expect(error).to_contain_text("snapshot-kept")
+                expect(error).not_to_contain_text("保存冲突")
+                expect(error).not_to_contain_text("画布编辑未保存")
+                expect(self.page.locator("#canvas-panel .error-text:visible")).to_have_count(1)
+
+    def test_permanent_project_deletion_clears_only_that_projects_failures(self) -> None:
+        self._preview_failure("deleted-project-preview")
+        self.page.click("#settings-open")
+        self._refuse("**/api/v1/backup?*", "global-setting-kept")
+        self.page.fill("#backup-verify-path", "missing.zip")
+        self.page.click("#backup-verify")
+        expect(self.page.locator("#settings-error")).to_contain_text("global-setting-kept")
+        for name in ("Beta", "Alpha"):
+            project_id = self.projects[name]
+            self._refuse(f"**/api/v1/projects/{project_id}/actions/rename", f"{name}-rename-failed")
+            row_action(self._row(name), "rename").click()
+            answer_dialog(self.page, name + " refused")
+            expect(self.page.locator("#list-error")).to_contain_text(f"{name}-rename-failed")
+        row_action(self._row("Alpha"), "remove").click()
+        answer_dialog(self.page)
+        expect(self._row("Alpha")).to_have_count(0)
+        removed = self.page.locator("#removed-project-list li", has_text="Alpha")
+        expect(removed).to_be_visible()
+        removed.get_by_role("button", name="删除工作台项目数据").click()
+        answer_dialog(self.page)
+        expect(removed).to_have_count(0)
+        error = self.page.locator("#list-error")
+        expect(error).to_contain_text("Beta-rename-failed")
+        expect(error).not_to_contain_text("Alpha-rename-failed")
+        self.page.unroute(f"**/api/v1/projects/{self.projects['Beta']}/actions/rename")
+        row_action(self._row("Beta"), "rename").click()
+        answer_dialog(self.page, "Beta renamed")
+        expect(self._row("Beta renamed")).to_have_count(1)
+        expect(error).to_be_hidden()
+        self.page.click("#settings-open")
+        expect(self.page.locator("#settings-error")).to_contain_text("global-setting-kept")
+        expect(self.page.locator("#settings-error")).to_be_visible()
+
+
 class _ModuleInternalsCase(unittest.TestCase):
     """在浏览器中运行 internal unit 与 component behavior，不冒充用户旅程。
 
@@ -8191,6 +8667,7 @@ class _CanvasInternalsCase(_ModuleInternalsCase):
               d.state.canvasCounter = 1;
               d.state.canvasBoardId = "b1";
               d.state.canvasSelection = [];
+              d.elements.canvasPanel.hidden = false;
               d.state.canvasQueue = [];
               d.state.canvasDiscardHold = new Set();
               d.state.canvasDocument = { name: "画布", boards: [{
@@ -9003,6 +9480,8 @@ class BranchGapTests(_ModuleInternalsCase):
               s.proposalsProject = p1;
               s.ownerProject = p1;
               s.lifeProject = p1;
+              d.elements.ownerPanel.hidden = false;
+              d.elements.proposalsPanel.hidden = false;
               window.__actionProject = p1;
               window.__dialogRequests = [];
               window.fetch = async (input, init) => { window.__dialogRequests.push({ url: String(input), method: init && init.method }); return new Response(
@@ -9108,7 +9587,7 @@ class BranchGapTests(_ModuleInternalsCase):
                 s.contextProjectId = "p1";
                 for (const key of ["assetsPanel", "tokensPanel", "documentPanel",
                                    "canvasPanel", "workPanel", "ownerPanel",
-                                   "lifePanel", "proposalsPanel"]) {
+                                   "lifePanel", "proposalsPanel", "settingsPanel"]) {
                   d.elements[key].hidden = false;
                 }
               };
@@ -9167,7 +9646,7 @@ class BranchGapTests(_ModuleInternalsCase):
                 renderInstance: "documentError", createDocument: "assetsError",
                 createSnapshot: "canvasError", runComparison: "canvasError",
                 canvasUndoRedo: "canvasError", projectArchive: "lifeError",
-                lifeVerb: "lifeError", loadBlobIntegrity: "settingsDiagnostics",
+                lifeVerb: "lifeError", loadBlobIntegrity: "settingsError",
                 createBackup: "settingsError", restoreBackup: "settingsError",
                 proposeBaseline: "tokensError", distillCandidate: "documentError",
                 createWorkRequest: "workError", createCanvas: "canvasError",
@@ -9203,7 +9682,7 @@ class BranchGapTests(_ModuleInternalsCase):
                 try {
                   await d[name](...args);
                   observed[name] = { requests: requests - before,
-                    visible: name === "loadBlobIntegrity" || !errorElement.hidden,
+                    visible: !errorElement.hidden,
                     text: errorElement.textContent };
                 } catch (error) {
                   errors.push(name + ": " + error.message);
@@ -10346,6 +10825,7 @@ class BranchGapTests(_ModuleInternalsCase):
               const project = { projectId: "p1", name: "P", canonicalPath: "C:/work",
                 grantScopes: ["read", "write"] };
               d.state.workProject = project;
+              d.elements.workPanel.hidden = false;
               d.state.context = null;
               d.state.contextProjectId = null;
               d.state.workRequests = [];
