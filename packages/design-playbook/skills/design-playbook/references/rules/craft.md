@@ -331,3 +331,33 @@ fix: replace off-scale literals with the nearest declared token, merge near-dupl
 related: CRAFT-06@1, A11Y-05@1
 history: 1 | 2026-10-10 | docs | initial registration, benchmark-informed scale entry; the project declares its own scale and no fixed grid is imposed
 ```
+
+## CRAFT-12 — Template-default signals
+
+```yaml
+id: CRAFT-12
+version: 1
+title: Template-default signals
+statement: Rendered surfaces present a model-default template rather than the product identity declared by the brief, bound baseline, or direction decision (observable); unrelated products become hard to tell apart and users lose trust and task confidence (user impact).
+capability-domain: D4
+executes-in: D4:interaction
+authority: advisory-aesthetic
+applicability-applicable: run has Fill output and at least one visible page or component surface
+applicability-not-applicable: planning-only run, or declared output has no visible page or component surface (observable reason required; a missing capture of existing Fill is not an exception)
+applicability-blocked: an in-scope Fill surface exists but rendered captures, relevant source, or the declarations needed for comparison are unavailable
+check-type: protocol-check
+check-inputs: rendered captures of the first viewport and repeated regions; source template partials, repeated wrappers, and global style rules; comparison against the brief, the bound DESIGN.md, and the direction decisions recorded in the decision report. This entry judges whether the rendered result fell back to a default template; DECIDE-01 judges whether the direction selection itself is a default, so a clear row here does not clear DECIDE-01 and the reverse.
+signals-rendered: a gradient introduction occupies the first viewport with a slogan but no product data, control, or task content; nested card frames give unrelated regions the same weight; emoji replace the declared icon treatment in controls or section headers; repeated uppercase letter-spaced labels name no real content category; unrelated information is forced into identical three-card groups; decorative motion has no associated state change; marketing, settings, and empty states use the same centered stack despite different declared duties
+signals-source: repeated template partials or wrappers that map to no brief field; a global look such as a gradient, radius, shadow, or motion applied without a direction decision; scene-specific regions replaced by a generic hero-plus-grid composition
+evidence-layers: rendered>=1, source>=1
+evidence-method: expert-review
+severity-default: S2 / judgment
+exceptions: the brief, bound baseline, or reference contract explicitly declares the signal as the wanted identity, and the row cites that declaration
+false-positives: an identity element the direction decision names as its memorable element; a single decorative moment that neither obstructs tasks nor carries meaning; a conventional template the brief actually calls for
+owner: craft -> R4; template -> R4; design -> R3
+provenance: benchmark-input-only
+status: advisory
+fix: trace each major region and material style choice to a brief fact, a bound baseline declaration, or a recorded direction decision; replace ungrounded template structures with the scene's own composition; keep only the identity elements the direction decision names
+related: DECIDE-01@1, CRAFT-02@1, CRAFT-03@1, CRAFT-10@1
+history: 1 | 2026-12-03 | docs | initial registration; benchmark-informed, first-party wording
+```

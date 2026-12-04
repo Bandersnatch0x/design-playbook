@@ -1083,8 +1083,8 @@ def validate_registry(banned: re.Pattern[str]) -> list[rules_registry.RuleEntry]
 
     detector_ids = _registry_craft_ids[:8]
     check(
-        _registry_craft_ids[8:] == ("CRAFT-09", "CRAFT-10", "CRAFT-11"),
-        "CRAFT fixtures cover CRAFT-01..08; CRAFT-09/10/11 recorded as "
+        _registry_craft_ids[8:] == ("CRAFT-09", "CRAFT-10", "CRAFT-11", "CRAFT-12"),
+        "CRAFT fixtures cover CRAFT-01..08; CRAFT-09/10/11/12 recorded as "
         "registry-gated without example-fixture coverage",
     )
 

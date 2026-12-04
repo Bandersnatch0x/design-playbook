@@ -36,3 +36,4 @@ Registry: `skills/design-playbook/references/rules.md`, full catalog (P3 run: �
 | SEC-02@1 | blocked | 条目 2026-10-10 注册，晚于本 run 存档；临时视图的 Esc / Return / Tab 键盘走查未采集 | - | - | - | - | - |
 | STATE-04@1 | blocked | 条目 2026-10-10 注册，晚于本 run 存档；通知出现与消失的时间戳及 live-region 语义未采集 | - | - | - | - | - |
 | CRAFT-11@1 | blocked | 条目 2026-10-10 注册，晚于本 run 存档；样式源码与声明刻度的比对未采集 | - | - | - | - | - |
+| CRAFT-12@1 | blocked | 条目 2026-12-03 注册，晚于本 run 存档；未采集首屏、重复区块与 brief、基线及方向决策的渲染和源码对照 | - | - | - | - | - |

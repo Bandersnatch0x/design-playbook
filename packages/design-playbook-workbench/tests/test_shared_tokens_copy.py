@@ -72,6 +72,13 @@ class SharedLockStartupTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "lock unreadable"):
             UIResources(self.base)
 
+    def test_a_wrong_lock_schema_refuses_to_start(self) -> None:
+        lock = json.loads((self.base / LOCK_NAME).read_text(encoding="utf-8"))
+        lock["schemaVersion"] = 2
+        (self.base / LOCK_NAME).write_text(json.dumps(lock), encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "lock unreadable"):
+            UIResources(self.base)
+
     def test_a_missing_locked_copy_refuses_to_start(self) -> None:
         (self.base / "tokens.css").unlink()
         with self.assertRaisesRegex(RuntimeError, "copy missing"):
