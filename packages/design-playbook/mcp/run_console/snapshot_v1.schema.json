@@ -276,6 +276,7 @@
             "owner-unmapped",
             "source-changed-during-build",
             "attestation-invalidated",
+            "preview-source-changed",
             "partial-write",
             "conflicting-authorities",
             "invariant-violation"
@@ -431,6 +432,54 @@
         "latestObservedStage": { "$ref": "#/$defs/nullableString" }
       }
     },
+    "sceneSetResult": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "setId",
+        "revision",
+        "setDigest",
+        "selectedDirectionId",
+        "requiredSceneIds",
+        "notSelectedSceneIds",
+        "selectionPending",
+        "missingSceneIds",
+        "recordedValidity",
+        "currentValidity",
+        "sourceVersions",
+        "recordedConfirmed"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schemaVersion": { "type": "integer", "enum": [1] },
+        "setId": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "revision": {
+          "anyOf": [{ "type": "integer", "minimum": 1 }, { "type": "null" }]
+        },
+        "setDigest": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "selectedDirectionId": { "$ref": "#/$defs/nullableString" },
+        "requiredSceneIds": { "$ref": "#/$defs/stringArray" },
+        "notSelectedSceneIds": { "$ref": "#/$defs/stringArray" },
+        "selectionPending": { "type": "boolean" },
+        "missingSceneIds": { "$ref": "#/$defs/stringArray" },
+        "recordedValidity": { "type": "string", "enum": ["valid", "invalid"] },
+        "currentValidity": { "type": "string", "enum": ["current", "stale", "unknown"] },
+        "sourceVersions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["sourceId", "sourceHash", "routeUrl"],
+            "additionalProperties": false,
+            "properties": {
+              "sourceId": { "type": "string" },
+              "sourceHash": { "type": "string" },
+              "routeUrl": { "type": "string" }
+            }
+          }
+        },
+        "recordedConfirmed": { "type": "boolean" }
+      }
+    },
     "previewResult": {
       "type": "object",
       "required": ["state", "round"],
@@ -443,6 +492,12 @@
         "round": {
           "anyOf": [
             { "type": "integer", "minimum": 0 },
+            { "type": "null" }
+          ]
+        },
+        "sceneSet": {
+          "anyOf": [
+            { "$ref": "#/$defs/sceneSetResult" },
             { "type": "null" }
           ]
         }

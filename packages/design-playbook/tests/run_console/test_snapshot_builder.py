@@ -250,7 +250,7 @@ class PassBuildTest(_BuilderTestCase):
         )
         self.assertEqual(
             self.document["execution"]["preview"]["result"],
-            {"state": "absent", "round": None},
+            {"state": "absent", "round": None, "sceneSet": None},
         )
         self.assertEqual(
             self.document["execution"]["repair"]["result"],
@@ -737,7 +737,7 @@ class PreviewConfirmProjectionTest(_BuilderTestCase):
             json.dumps(self._confirm_record(), ensure_ascii=False),
         )
         self.assertEqual(
-            self._preview_result(), {"state": "confirmed", "round": 1}
+            self._preview_result(), {"state": "confirmed", "round": 1, "sceneSet": None}
         )
 
     def test_prototype_hash_mismatch_is_never_upgraded_to_confirmed(self) -> None:
@@ -755,7 +755,7 @@ class PreviewConfirmProjectionTest(_BuilderTestCase):
         )
         result = self._preview_result()
         self.assertNotEqual(result["state"], "confirmed")
-        self.assertEqual(result, {"state": "invalid", "round": 1})
+        self.assertEqual(result, {"state": "invalid", "round": 1, "sceneSet": None})
 
     def test_confirmed_without_expected_digest_stays_confirmed(self) -> None:
         # The owner has no stored digest to check against (pre-0.4.4 or
@@ -770,7 +770,7 @@ class PreviewConfirmProjectionTest(_BuilderTestCase):
             ),
         )
         self.assertEqual(
-            self._preview_result(), {"state": "confirmed", "round": 1}
+            self._preview_result(), {"state": "confirmed", "round": 1, "sceneSet": None}
         )
 
     def test_aborted_confirm_projects_aborted(self) -> None:
@@ -780,7 +780,7 @@ class PreviewConfirmProjectionTest(_BuilderTestCase):
             json.dumps(self._confirm_record(aborted=True), ensure_ascii=False),
         )
         self.assertEqual(
-            self._preview_result(), {"state": "aborted", "round": 1}
+            self._preview_result(), {"state": "aborted", "round": 1, "sceneSet": None}
         )
 
     def test_unconfirmed_record_projects_invalid(self) -> None:
@@ -798,11 +798,11 @@ class PreviewConfirmProjectionTest(_BuilderTestCase):
             ),
         )
         self.assertEqual(
-            self._preview_result(), {"state": "invalid", "round": 1}
+            self._preview_result(), {"state": "invalid", "round": 1, "sceneSet": None}
         )
 
     def test_round_without_confirm_projects_open(self) -> None:
-        self.assertEqual(self._preview_result(), {"state": "open", "round": 1})
+        self.assertEqual(self._preview_result(), {"state": "open", "round": 1, "sceneSet": None})
 
 
 class BuilderSafetyTest(_BuilderTestCase):

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 _ARTIFACT_ROUND = re.compile(
-    r"^(?:(?:confirm|decision)-)?round-(\d+)\.(?:html|json)$", re.I
+    r"^(?:(?:confirm|decision|scene-set)-)?round-(\d+)\.(?:html|json)$", re.I
 )
 _CONFIRM_NAME = re.compile(r"^confirm-round-(\d+)\.json$", re.I)
 _DECISION_NAME = re.compile(r"^decision-round-(\d+)\.json$", re.I)
@@ -94,6 +94,8 @@ class PreviewSnapshot:
     canonical_current_confirm: ConfirmRecord | None
     facts: tuple[IntegrityFact, ...]
     rounds: tuple[int, ...] = ()
+    scene_set_rounds: tuple[int, ...] = ()
+    scene_set_current: dict[str, Any] | None = None
 
 
 def evaluate_feedback_floor(
@@ -132,6 +134,7 @@ _MISSING = object()
 def compute_binding_digest(
     *, round_n: int, prototype_html_hash: str, report_ref: str,
     summary: str, options: list[str], route_url: str | object = "",
+    set_digest: str | object = _MISSING,
 ) -> dict[str, Any]:
     """Build the binding record (canonical fields + SHA-256 digest).
 
@@ -157,6 +160,10 @@ def compute_binding_digest(
         # The bound live-route URL is part of the digest so a committed round
         # replays from the record instead of re-observing the network.
         fields["route_url"] = route_url
+    if set_digest is not _MISSING:
+        # A scene-set round binds its immutable SceneSetSnapshot digest too.
+        # Legacy callers omit it so their canonical bytes stay unchanged.
+        fields["set_digest"] = set_digest
     canonical = json.dumps(
         fields, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
@@ -180,9 +187,12 @@ def binding_equivalent(stored: dict[str, Any], expected: dict[str, Any]) -> bool
         return False
     if stored_route != expected_route:
         return False
+    keys = ["round", "prototype_html_hash", "report_ref", "summary", "options"]
+    if "set_digest" in stored or "set_digest" in expected:
+        keys.append("set_digest")
     return all(
         stored.get(key) == expected.get(key)
-        for key in ("round", "prototype_html_hash", "report_ref", "summary", "options")
+        for key in keys
     )
 
 
@@ -254,6 +264,226 @@ def _valid_decision_entry(path: Path) -> bool:
     return binding.get("digest") == expected["digest"]
 
 
+def _valid_scene_decision_entry(path: Path) -> bool:
+    match = _DECISION_NAME.match(path.name)
+    if not match or not path.is_file():
+        return False
+    try:
+        entry = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(entry, dict)
+        and entry.get("schema_version") == 2
+        and isinstance(entry.get("scene_set"), dict)
+        and isinstance(entry["scene_set"].get("result"), dict)
+        and isinstance(entry.get("binding"), dict)
+        and entry["binding"].get("round") == int(match.group(1))
+    )
+
+
+def _invalid_scene_set_projection(snapshot: object = None) -> dict[str, Any]:
+    declaration = snapshot.get("declaration") if isinstance(snapshot, dict) else None
+    if not isinstance(declaration, dict):
+        declaration = {}
+    set_id = declaration.get("setId")
+    revision = declaration.get("revision")
+    set_digest = snapshot.get("setDigest") if isinstance(snapshot, dict) else None
+    return {
+        "schemaVersion": 1,
+        "setId": set_id if isinstance(set_id, str) else None,
+        "revision": (
+            revision
+            if isinstance(revision, int) and not isinstance(revision, bool)
+            else None
+        ),
+        "setDigest": set_digest if isinstance(set_digest, str) else None,
+        "selectedDirectionId": None,
+        "requiredSceneIds": [],
+        "notSelectedSceneIds": [],
+        "selectionPending": False,
+        "missingSceneIds": [],
+        "recordedValidity": "invalid",
+        "currentValidity": "unknown",
+        "sourceVersions": [],
+        "recordedConfirmed": False,
+    }
+
+
+def _scene_set_current(preview_dir: Path, round_n: int) -> dict[str, Any] | None:
+    """Project the read-only Console facts for the current scene-set round.
+
+    The canonical log block is the only semantic authority. A decision entry is
+    read solely to decide whether a confirm record should be verified; its
+    result never substitutes for the log (F3/S-05).
+    """
+    from design_playbook.mcp.preview import scene_set as scene_set_module
+
+    snapshot_path = preview_dir / f"scene-set-round-{round_n}.json"
+    if not snapshot_path.is_file():
+        # The round is still a scene-set round (detected from its decision
+        # entry or confirm); a missing snapshot is invalid, never a fallback
+        # to the legacy v1 confirm path (P-08).
+        return _invalid_scene_set_projection()
+    try:
+        snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return _invalid_scene_set_projection()
+    if not isinstance(snapshot, dict):
+        return _invalid_scene_set_projection()
+
+    readback: dict[str, Any] | None = None
+    try:
+        from design_playbook.mcp.preview import transaction as transaction_module
+
+        readback = transaction_module.read_scene_set_result(preview_dir, round_n)
+    except (OSError, TypeError, ValueError):
+        readback = None
+    if readback is None:
+        result: dict[str, Any] = {}
+        recorded_validity = "invalid"
+        current_validity = "unknown"
+    else:
+        result = readback["recordedResult"]
+        read_validity = readback["readValidity"]
+        recorded_validity = (
+            "valid"
+            if result.get("recordedValidity") == "valid"
+            and read_validity.get("recordedValidity") == "valid"
+            else "invalid"
+        )
+        current_validity = read_validity["currentValidity"]
+
+    entry: dict[str, Any] | None = None
+    try:
+        entry = json.loads(
+            (preview_dir / decision_name(round_n)).read_text(encoding="utf-8")
+        )
+        if not isinstance(entry, dict) or entry.get("schema_version") != 2:
+            entry = None
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        entry = None
+
+    scope = result.get("scope") if isinstance(result.get("scope"), dict) else {}
+    declared = snapshot.get("declaration") if isinstance(
+        snapshot.get("declaration"), dict
+    ) else {}
+    raw_required = scope.get("requiredSceneIds")
+    if isinstance(raw_required, list):
+        # An empty required list is a legitimate fact (a direction with no
+        # common scenes yet), never a missing value to be replaced (F28).
+        required = list(raw_required)
+    else:
+        required = [
+            scene["id"] for scene in declared.get("scenes", [])
+            if isinstance(scene, dict) and isinstance(scene.get("id"), str)
+        ]
+    coverage = result.get("coverage") if isinstance(result.get("coverage"), dict) else {}
+    source_versions = []
+    raw_sources = snapshot.get("sources")
+    if isinstance(raw_sources, list):
+        for source in raw_sources:
+            if not isinstance(source, dict):
+                continue
+            source_id = source.get("sourceId")
+            source_hash = source.get("sourceHash")
+            if not isinstance(source_id, str) or not isinstance(source_hash, str):
+                continue
+            source_versions.append({
+                "sourceId": source_id,
+                "sourceHash": source_hash,
+                "routeUrl": (
+                    source.get("routeUrl")
+                    if isinstance(source.get("routeUrl"), str) else ""
+                ),
+            })
+    confirm_path = preview_dir / confirm_name(round_n)
+    recorded_confirmed = False
+    if confirm_path.is_file():
+        # F-SEC-01/F49: raw confirm flags are not authority. The only
+        # confirmation this projection may believe is the one
+        # transaction.load_scene_set_confirm accepts: a scene-set confirm
+        # record whose binding, scope, coverage, per-scene inspections and
+        # sceneResultRef agree with the canonical log block. The reader no
+        # longer needs the recovery-only decision entry; a missing entry is a
+        # repair concern, not a semantic one (spec 260/261).
+        try:
+            from design_playbook.mcp.preview import transaction as transaction_module
+            from design_playbook.mcp.preview.transaction_errors import (
+                ConfirmRecordError,
+                TransactionConflict,
+            )
+
+            record = transaction_module.load_scene_set_confirm(preview_dir, round_n)
+        except (
+            ConfirmRecordError,
+            TransactionConflict,
+            scene_set_module.SceneSetReadError,
+            OSError,
+            ValueError,
+        ):
+            recorded_validity = "invalid"
+        else:
+            if record is None:
+                recorded_validity = "invalid"
+            else:
+                # A recorded confirmation is only believable when the
+                # confirm's own coverage fields agree with the result's
+                # derived scope (S-04); raw booleans alone are not authority.
+                record_scope = record.get("scope")
+                recorded_confirmed = (
+                    # Only a confirm result can own a confirmation, and its
+                    # coverage/floor facts must agree with the canonical
+                    # result, not just with the self-described record
+                    # (F26/A02/A16/R07).
+                    result.get("intent") == "confirm"
+                    and (result.get("coverage") or {}).get("pass") is True
+                    and record.get("intent") == "confirm"
+                    and record.get("confirmed") is True
+                    and record.get("floor_pass") is True
+                    and record.get("aborted") is not True
+                    and record.get("coverage_pass") is True
+                    and isinstance(record_scope, dict)
+                    and record_scope.get("selectionPending") is False
+                )
+    elif (
+        isinstance(result, dict)
+        and result.get("intent") == "confirm"
+        and (result.get("coverage") or {}).get("pass") is True
+    ):
+        # A complete confirm result without its confirm record is an
+        # incomplete projection, not a pass. This is a log fact, so it does
+        # not depend on the decision entry (F49).
+        recorded_validity = "invalid"
+    if recorded_validity != "valid" or not result:
+        recorded_confirmed = False
+    declaration = snapshot.get("declaration") if isinstance(
+        snapshot.get("declaration"), dict
+    ) else {}
+    set_id = declaration.get("setId")
+    revision = declaration.get("revision")
+    set_digest = snapshot.get("setDigest")
+    return {
+        "schemaVersion": 1,
+        "setId": set_id if isinstance(set_id, str) else None,
+        "revision": (
+            revision
+            if isinstance(revision, int) and not isinstance(revision, bool)
+            else None
+        ),
+        "setDigest": set_digest if isinstance(set_digest, str) else None,
+        "selectedDirectionId": scope.get("selectedDirectionId"),
+        "requiredSceneIds": required,
+        "notSelectedSceneIds": list(scope.get("notSelectedSceneIds") or []),
+        "selectionPending": bool(scope.get("selectionPending")),
+        "missingSceneIds": list(coverage.get("missingSceneIds") or []),
+        "recordedValidity": recorded_validity if result else "invalid",
+        "currentValidity": current_validity,
+        "sourceVersions": source_versions,
+        "recordedConfirmed": recorded_confirmed,
+    }
+
+
 def inspect_preview(preview_dir: Path) -> PreviewSnapshot:
     """Read Preview artifacts once and return current-first integrity facts."""
     if not preview_dir.is_dir():
@@ -292,6 +522,45 @@ def inspect_preview(preview_dir: Path) -> PreviewSnapshot:
         for round_n in [_round_from_name(path.name)]
         if round_n is not None
     ]
+    scene_set_round_set = {
+        int(path.name[len("scene-set-round-"):-len(".json")])
+        for path in entries
+        if path.is_file()
+        and path.name.startswith("scene-set-round-")
+        and path.name.endswith(".json")
+        and path.name[len("scene-set-round-"):-len(".json")].isdigit()
+    }
+    # A scene-set round is identified by its own artifacts, not only by the
+    # snapshot filename: a deleted snapshot must not demote a v2 decision or
+    # a collection confirm to the legacy v1 path (P-08).
+    for path in entries:
+        if not path.is_file():
+            continue
+        if _DECISION_NAME.match(path.name):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            if isinstance(data, dict) and data.get("schema_version") == 2:
+                round_n = _round_from_name(path.name)
+                if round_n is not None:
+                    scene_set_round_set.add(round_n)
+        elif _CONFIRM_NAME.match(path.name):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            # Any explicit scene-set schema version makes this a scene-set
+            # round. An unknown version is invalid through the normal reader
+            # path; it must never fall back to the legacy v1 confirm (F18).
+            if (
+                isinstance(data, dict)
+                and "scene_set_schema_version" in data
+            ):
+                round_n = _confirm_round(path, data)
+                if round_n is not None:
+                    scene_set_round_set.add(round_n)
+    scene_set_rounds = sorted(scene_set_round_set)
     log_path = preview_dir / "log.md"
     if log_path.is_file():
         try:
@@ -310,9 +579,19 @@ def inspect_preview(preview_dir: Path) -> PreviewSnapshot:
             continue
         if _round_from_name(path.name) is not None and path.suffix.lower() == ".html":
             occurrence_sources.append(path.name)
-        elif _valid_decision_entry(path):
+        elif _valid_decision_entry(path) or _valid_scene_decision_entry(path):
+            occurrence_sources.append(path.name)
+    for path in entries:
+        if path.is_file() and path.name in {
+            f"scene-set-round-{round_n}.json" for round_n in scene_set_rounds
+        }:
             occurrence_sources.append(path.name)
     occurred = bool(occurrence_sources)
+    scene_set_current = (
+        _scene_set_current(preview_dir, current_round)
+        if current_round is not None and current_round in scene_set_rounds
+        else None
+    )
 
     parsed: list[tuple[Path, object, int | None]] = []
     for path in entries:
@@ -434,6 +713,27 @@ def inspect_preview(preview_dir: Path) -> PreviewSnapshot:
             # confirmed state (ADR-0013; run-snapshot parity section 2).
             canonical_current_confirm = record
 
+    if (
+        scene_set_current is not None
+        and current_round is not None
+        and scene_set_current["recordedValidity"] != "valid"
+    ):
+        # A damaged/incomplete scene-set record must never fall back to an
+        # older legacy confirm or to a raw confirm file whose canonical log
+        # block cannot be verified.
+        current_records = [
+            record for record in current_records
+            if record.path.name != confirm_name(current_round)
+        ]
+        canonical_current_confirm = None
+        facts.append(
+            IntegrityFact(
+                "scene_set_invalid",
+                "scene-set round record is incomplete or corrupt",
+                preview_dir / f"scene-set-round-{current_round}.json",
+            )
+        )
+
     return PreviewSnapshot(
         preview_dir=preview_dir,
         occurred=occurred,
@@ -443,4 +743,6 @@ def inspect_preview(preview_dir: Path) -> PreviewSnapshot:
         canonical_current_confirm=canonical_current_confirm,
         facts=tuple(facts),
         rounds=tuple(sorted(set(rounds))),
+        scene_set_rounds=tuple(scene_set_rounds),
+        scene_set_current=scene_set_current,
     )

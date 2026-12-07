@@ -35,9 +35,28 @@ def ledger_path(preview_dir: Path, *, root: Path | None = None) -> Path:
 def append_record(
     preview_dir: Path, record: dict[str, Any], *, root: Path | None = None
 ) -> None:
-    """Append one round record; a failed append fails the transaction."""
+    """Append one round record; a failed append fails the transaction.
+
+    A same-binding replay must not duplicate its registration: an existing
+    line with the same round and decision id is already the durable fact.
+    """
     path = ledger_path(preview_dir, root=root)
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        existing_lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        existing_lines = []
+    for line in existing_lines:
+        try:
+            existing = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (
+            isinstance(existing, dict)
+            and existing.get("round") == record.get("round")
+            and existing.get("decision_id") == record.get("decision_id")
+        ):
+            return
     line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
     with path.open("a", encoding="utf-8") as fh:
         fh.write(line)

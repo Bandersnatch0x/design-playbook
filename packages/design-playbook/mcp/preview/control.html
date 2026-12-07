@@ -6,6 +6,7 @@
   <input type="hidden" name="anchors_json" id="dpb-anchors-json" value="[]" />
   <input type="hidden" name="visual_edits_json" id="dpb-visual-edits-json" value="{visual_edits_hidden}" />
   <input type="hidden" name="criteria_json" id="dpb-criteria-json" value="{criteria_hidden}" />
+  <input type="hidden" name="scene_set_review_json" id="dpb-scene-review-json" value="{{}}" />
 
   <!-- 1. Header: breadcrumb / viewport+mode / dynamic decision trigger -->
   <header class="dpb-header" id="dpb-header">
@@ -106,6 +107,8 @@
       <span id="dpb-gate-reason" class="dpb-sr-only" role="status" data-i18n="gate_reason">{t_gate_reason}</span>
     </div>
   </header>
+
+{scene_set_html}
 
   <!-- 2. Workspace: canvas + docked mini-toolbar + unified right rail -->
   <div class="dpb-workspace" id="dpb-workspace">

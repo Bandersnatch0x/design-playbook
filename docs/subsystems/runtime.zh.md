@@ -4,7 +4,7 @@
 
 ## Preview
 
-[Preview 运行时](../../packages/design-playbook/mcp/preview/) 承载候选界面、反馈与确认事务。[预览操作契约](../../packages/design-playbook/skills/design-playbook/references/preview-ops.md) 定义 agent 如何使用它；[ADR-0013](../adr/0013-preview-decision-transaction.md) 记录事务边界。
+[Preview 运行时](../../packages/design-playbook/mcp/preview/) 承载候选界面、反馈与确认事务。[预览操作契约](../../packages/design-playbook/skills/design-playbook/references/preview-ops.md) 定义 agent 如何使用它；[ADR-0013](../adr/0013-preview-decision-transaction.md) 记录事务边界。自 2026-12-05 起，`preview_prototype` 接受可选 `scene_set` 声明并支持 revision 固定的多场景集合：显式方向、步骤/状态、document 或 bridge 激活与可观察 checks、逐场景检查，以及可选的 `ddBinding.candidateByDirection` 一对一映射。`confirm` 写带集合范围与 `sceneResultRef` 的 confirm；`skip`/`revise`/`abort` 不写 confirm，规范结果从 `preview/log.md` 唯一的 `scene_set_result` 块读取。失效的 activation epoch 永久失去检查信用；未选方向只作上下文，不提供 floor 信用。2026-12-06 起支持场景视觉编辑结算：编辑后立即确认先等真实编辑回执并要求同一 activation 的最新检查，换景前排空失败留原场景、取消导航不声称回滚已发编辑，回访从干净 frame 重放有效 `visualBatches` 且原 wrapper/activation 不改写、不追加信用；同场景按 locator/property 折叠净效果，值冲突或重放失败阻断并清除检查信用，`writesSource` 保持 `false`。
 
 是否可继续 Fill 由确认工件及校验结果决定，不以浏览器窗口关闭、HTTP 请求成功或 agent 的文字声明代替。调整前端按钮、标注或版本交互时，必须保持确认事务语义，并运行对应浏览器回归。
 

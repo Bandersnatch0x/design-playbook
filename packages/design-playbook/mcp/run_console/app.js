@@ -142,6 +142,16 @@
       stage_skipped_prefix: "Skipped: ",
       heading_preview: "Preview",
       term_state: "State",
+      term_scene_set: "Scene set",
+      term_revision: "Revision",
+      term_selected_direction: "Selected direction",
+      term_required_scenes: "Required scenes",
+      term_not_selected: "Not selected",
+      term_missing_scenes: "Missing scenes",
+      term_recorded_confirmed: "Recorded confirmed",
+      term_recorded_validity: "Recorded validity",
+      term_current_validity: "Current validity",
+      term_source_versions: "Recorded sources",
       term_round: "Round",
       heading_repair: "Repair",
       term_rounds: "Rounds",
@@ -418,6 +428,16 @@
       stage_skipped_prefix: "已跳过: ",
       heading_preview: "预览状态",
       term_state: "状态",
+      term_scene_set: "场景集合",
+      term_revision: "修订",
+      term_selected_direction: "所选方向",
+      term_required_scenes: "必需场景",
+      term_not_selected: "未选场景",
+      term_missing_scenes: "缺口场景",
+      term_recorded_confirmed: "记录已确认",
+      term_recorded_validity: "记录有效性",
+      term_current_validity: "当前有效性",
+      term_source_versions: "记录来源",
       term_round: "轮次",
       heading_repair: "修复记录",
       term_rounds: "轮次数",
@@ -1334,7 +1354,28 @@
 
     var previewBlock = el("div", null, el("h3", null, t("heading_preview")));
     assertionNodes(execution.preview, function (result) {
-      return kv(t("term_state"), result.state, t("term_round"), result.round === null ? "—" : String(result.round));
+      var node = el("div", null,
+        kv(t("term_state"), result.state, t("term_round"), result.round === null ? "—" : String(result.round))
+      );
+      if (result.sceneSet) {
+        var scene = result.sceneSet;
+        var sources = (scene.sourceVersions || []).map(function (source) {
+          return String(source.sourceId) + ": " + String(source.sourceHash || "—");
+        }).join(", ");
+        node.appendChild(kv(
+          t("term_scene_set"), String(scene.setId),
+          t("term_revision"), String(scene.revision),
+          t("term_selected_direction"), scene.selectedDirectionId === null ? t("val_none") : String(scene.selectedDirectionId),
+          t("term_required_scenes"), scene.requiredSceneIds.length ? scene.requiredSceneIds.join(", ") : t("val_none"),
+          t("term_not_selected"), scene.notSelectedSceneIds.length ? scene.notSelectedSceneIds.join(", ") : t("val_none"),
+          t("term_missing_scenes"), scene.missingSceneIds.length ? scene.missingSceneIds.join(", ") : t("val_none"),
+          t("term_recorded_confirmed"), scene.recordedConfirmed ? t("val_yes") : t("val_no"),
+          t("term_recorded_validity"), String(scene.recordedValidity),
+          t("term_current_validity"), String(scene.currentValidity),
+          t("term_source_versions"), sources || t("val_none")
+        ));
+      }
+      return node;
     }).forEach(function (node) { previewBlock.appendChild(node); });
 
     var repairBlock = el("div", null, el("h3", null, t("heading_repair")));

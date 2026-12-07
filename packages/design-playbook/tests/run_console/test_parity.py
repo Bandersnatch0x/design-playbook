@@ -367,7 +367,7 @@ class PassParityTest(_ParityTestCase):
             ),
         )
         self.assertEqual(
-            document["execution"]["preview"]["result"], {"state": "absent", "round": None}
+            document["execution"]["preview"]["result"], {"state": "absent", "round": None, "sceneSet": None}
         )
         self.assertEqual(
             document["execution"]["repair"]["result"],

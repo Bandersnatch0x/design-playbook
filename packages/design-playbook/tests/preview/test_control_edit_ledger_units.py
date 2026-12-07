@@ -156,6 +156,16 @@ eq(L.seqOf([]), 0, "seqOf of an empty group is zero");
 eq(L.getEntryId({ _seq: 0, _entryId: undefined }), 0, "getEntryId keeps a real zero");
 eq(L.getEntryId(undefined), null, "getEntryId of nothing is null");
 
+// signatureOf: the scene shell's only way to notice a value change that the
+// entry count hides (a coalesced edit keeps one entry). Same count, new value
+// must produce a different signature; a pure re-order must not.
+var sigBefore = L.signatureOf([edit(1, "color", "a", "b")]);
+var sigAfter = L.signatureOf([edit(1, "color", "a", "c")]);
+eq(sigBefore === sigAfter, false, "a coalesced value change moves the signature");
+eq(L.signatureOf([edit(1, "color", "a", "b")]),
+  L.signatureOf([edit(1, "color", "a", "b")]), "an unchanged batch keeps its signature");
+eq(L.signatureOf([]), "", "an empty batch has an empty signature");
+
 console.log(JSON.stringify(failures));
 """
 

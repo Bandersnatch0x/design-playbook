@@ -162,6 +162,11 @@
     syncHidden();
     updateStatus();
     scheduleDraft();
+    // An annotation change is review content: a scene collection's earlier
+    // "checked" credit stops counting until the scene is re-checked.
+    if (typeof window.DPB_SCENE_NOTIFY === "function") {
+      window.DPB_SCENE_NOTIFY("content");
+    }
   });
   // Return in an anchor note keeps the note and leaves the field. It never
   // reaches the form: the blur commits the edit through the change listener.
@@ -203,6 +208,9 @@
       if (removed) delete resolvedSet[removed.selector];
       if (activeIdx >= anchors.length) activeIdx = anchors.length - 1;
       render();
+      if (typeof window.DPB_SCENE_NOTIFY === "function") {
+        window.DPB_SCENE_NOTIFY("content");
+      }
       return;
     }
     var rs = e.target.closest("[data-rs]");
@@ -215,6 +223,9 @@
         resolvedSet[sel] = true;
       }
       render();
+      if (typeof window.DPB_SCENE_NOTIFY === "function") {
+        window.DPB_SCENE_NOTIFY("content");
+      }
       return;
     }
   });
@@ -342,8 +353,10 @@
   }
   window.dpbFloorVerdict = dpbFloorVerdict;
   function isSubstantive() {
+    var floorAnchors = typeof window.DPB_SCENE_FLOOR_ANCHORS === "function"
+      ? window.DPB_SCENE_FLOOR_ANCHORS() : anchors;
     return dpbFloorVerdict({
-      anchors: anchors,
+      anchors: floorAnchors,
       feedback: feedbackValue(),
       effectiveEdit: hasEffectiveVisualEdits(),
       flushableEdit: editorCanFlush() && hasUnflushedVisualEdits(),
@@ -669,6 +682,10 @@
   }
 
   form.addEventListener("submit", function (e) {
+    // Scene collections own their submit preflight and drain in control.js;
+    // this legacy listener must not run a second visual-batch gate after an
+    // activation's segment has been sealed.
+    if (window.DPB_SCENE_SET) return;
     // A mouse click on any submit trigger must not silently drop an
     // uncommitted draft — fold it first (same defense as the Ctrl+Enter path).
     if (draftPopoverOpen() && annoInput && annoInput.value.trim()) saveDraftAnchor();

@@ -137,6 +137,8 @@ codex plugin add design-playbook@design-playbook
 
 **预览评审工作台**——检查设计、定位反馈，再确认或要求修改。控制壳还带一项有界的[视觉编辑能力](docs/adr/0047-preview-visual-editing-capability.md)（缩放、拖拽移动、经检查器改文字与颜色；仅本地验证，无源码写入器）。[已收录的人工确认记录](./packages/design-playbook/showcase/README.md#case-b) 来自独立的入驻表单任务，不是队列案例的确认，也不代表产品实现已通过验收：
 
+Preview MCP 还接受可选的 `scene_set` 声明。集合评审管理一个不可变、按 revision 固定的集合：显式方向、步骤/状态、document 或 bridge 激活，以及可观察的 bridge checks——每个 bridge 场景必须证明声明的状态，而不是仅凭加载成功。所选方向的全部场景与公共场景构成必需覆盖；其他方向记录为未选，改变方向会清空原选择下的检查信用。DD 绑定的条目通过 `ddBinding.candidateByDirection` 冻结 directionId 到 candidate id 的一对一映射，confirm 记录真实选择。`confirm` 写入带集合范围的常规 `confirm-round-*.json`；`skip`/`revise`/`abort` 不写 confirm 文件，其规范结果从 `preview/log.md` 中唯一的 `scene_set_result` 块读取。源或集合变化、失效的激活 epoch 或新轮次都不会复用旧确认；必须开新轮/新 revision 重新评审。场景视觉编辑按 activation 段结算：编辑后立即确认会等待真实编辑回执并要求最新检查信用，换景前先排空当前段，回访在干净 frame 重放已封存段且不改写原 wrapper、不追加信用。值冲突或重放失败会阻断该场景。该能力只产生评审证据：`writesSource` 为 `false`，不修改业务源码。详见 [preview-ops](./packages/design-playbook/skills/design-playbook/references/preview-ops.md)。
+
 <a href="packages/design-playbook/showcase/screenshots/05-preview-confirm.png"><img src="packages/design-playbook/showcase/screenshots/05-preview-confirm.png" alt="Preview 确认工作台——批注后确认或打回" width="640" /></a>
 
 查看[三类案例及各自的证据边界](./packages/design-playbook/showcase/README.md)，或打开[完整的当前实跑](./packages/design-playbook/showcase/case-reader/index.html)——其中包含接续暂停点与生成的静态交付包。重试界面来自另一任务，使用本地模拟数据，不执行插件。

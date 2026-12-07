@@ -1171,6 +1171,36 @@ class RCV1R1LegibilityRemediationTest(BrowserTestCase):
         expect(self.page.locator("#build-state-chip-label")).to_have_text("Snapshot current")
 
 
+class SceneSetPreviewSummaryTest(BrowserTestCase):
+    """T-172 A14: the existing page shows the narrow scene-set read-only summary."""
+
+    def test_scene_set_scope_and_validity_are_visible(self) -> None:
+        import os
+        from unittest import mock
+
+        from tests.preview.test_scene_set import (
+            run_scene,
+            scene_collector,
+            scene_set_input,
+        )
+
+        preview = self.console.run_root / "preview"
+        preview.mkdir(exist_ok=True)
+        ledger_dir = tempfile.mkdtemp(dir=self.console.base)
+        with mock.patch.dict(
+            os.environ, {"DESIGN_PLAYBOOK_PREVIEW_LEDGER_DIR": ledger_dir}
+        ):
+            run_scene(
+                preview,
+                scene_input=scene_set_input(setId="set-ui"),
+                collect=scene_collector(),
+            )
+        self.open()
+        text = self.page.locator("#section-execution").inner_text()
+        self.assertIn("set-ui", text)
+        self.assertIn("scene-main", text)
+        self.assertIn("current", text)
+
+
 if __name__ == "__main__":
     unittest.main()
-

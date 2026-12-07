@@ -43,7 +43,7 @@ _UNKNOWN_REASON_CODES = frozenset(
     }
 )
 _STALE_REASON_CODES = frozenset(
-    {"source-changed-during-build", "attestation-invalidated"}
+    {"source-changed-during-build", "attestation-invalidated", "preview-source-changed"}
 )
 _INCONSISTENT_REASON_CODES = frozenset(
     {"partial-write", "conflicting-authorities", "invariant-violation"}

@@ -102,6 +102,37 @@ def _declared_source_digest(
         raise VisualBatchError(f"declared source observation failed: {exc}") from exc
 
 
+def _fetch_route(route_url: str) -> bytes:
+    """Fetch one explicit loopback HTML route without redirects or proxies."""
+    route_url = validate_live_route_url(route_url)
+    try:
+        with build_opener(ProxyHandler({}), _NoRedirect()).open(
+            route_url, timeout=3
+        ) as response:
+            if response.headers.get_content_type() != "text/html":
+                raise VisualBatchError("live route must return text/html")
+            body = response.read(MAX_ROUTE_BYTES + 1)
+    except (OSError, URLError) as exc:
+        raise VisualBatchError(f"live route observation failed: {exc}") from exc
+    if len(body) > MAX_ROUTE_BYTES:
+        raise VisualBatchError("live route exceeds the 2 MiB review limit")
+    return body
+
+
+def observe_route(route_url: str, artifact_hash: str) -> str:
+    """Bind one live route's response bytes to a caller-known artifact hash.
+
+    Used when the declared source is inline HTML: there is no local artifact
+    path for the sidecar rule, so the artifact digest is the caller's inline
+    bytes digest and the route plus its response are the live part.
+    """
+    route_url = validate_live_route_url(route_url)
+    body = _fetch_route(route_url)
+    return hashlib.sha256(
+        (artifact_hash + "\n" + route_url + "\n").encode() + body
+    ).hexdigest()
+
+
 def observe_visual_source(
     prototype: Path, route_url: str = "", *,
     source_root: Path | None = None, asset_map: Path | None = None,
@@ -111,15 +142,7 @@ def observe_visual_source(
     if not route_url:
         return artifact_hash
     route_url = validate_live_route_url(route_url)
-    try:
-        with build_opener(ProxyHandler({}), _NoRedirect()).open(route_url, timeout=3) as response:
-            if response.headers.get_content_type() != "text/html":
-                raise VisualBatchError("live route must return text/html")
-            body = response.read(MAX_ROUTE_BYTES + 1)
-    except (OSError, URLError) as exc:
-        raise VisualBatchError(f"live route observation failed: {exc}") from exc
-    if len(body) > MAX_ROUTE_BYTES:
-        raise VisualBatchError("live route exceeds the 2 MiB review limit")
+    body = _fetch_route(route_url)
     source_digest = _declared_source_digest(prototype, source_root=source_root, asset_map=asset_map)
     binding = b"declared-source\0" + source_digest.encode() if source_digest is not None else body
     return hashlib.sha256((artifact_hash + "\n" + route_url + "\n").encode() + binding).hexdigest()

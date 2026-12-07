@@ -180,6 +180,79 @@ def check_preview(
         )]
 
     fact_findings = _g5_fact_findings(snapshot)
+    scene_set_current = snapshot.scene_set_current
+    if (
+        scene_set_current is not None
+        and scene_set_current.get("recordedValidity") != "valid"
+    ):
+        # F-SEC-01: a scene-set confirm is only valid when the owner's reader
+        # accepts it. The integrity projection has already run
+        # transaction.load_scene_set_confirm; do not let a raw confirm file
+        # with confirmed=true/floor_pass=true stand in for it.
+        return [finding(
+            "G5.invalid_confirm_record",
+            "G5 preview: the latest scene-set round's decision/confirm/log "
+            "chain is invalid; the confirm record is missing, incomplete, or "
+            "does not match the canonical log block",
+            owner=f"preview/scene-set-round-{snapshot.current_round}.json",
+            expected=(
+                "valid scene-set decision entry, owner-recomputed confirm "
+                "record and canonical log block"
+            ),
+            actual="scene-set record invalid",
+            repair=(
+                "Re-run the scene-set preview transaction round or restore "
+                "its decision, confirm and log artifacts"
+            ),
+        )]
+    if scene_set_current is not None:
+        # ADR-0051: the scene-set increment adds "current scene binding
+        # valid" and "inspection coverage complete". A known drift or an
+        # unobservable live route is not a current confirmation (P-06b).
+        current_validity = scene_set_current.get("currentValidity")
+        owner = f"preview/scene-set-round-{snapshot.current_round}.json"
+        if current_validity == "stale":
+            return [finding(
+                "G5.scene_set_stale",
+                "G5 preview: a recorded scene-set source no longer matches "
+                "the current source; the confirmation is not current",
+                owner=owner,
+                expected="every recorded source observable and unchanged",
+                actual="a recorded source changed",
+                repair=(
+                    "Re-observe the sources in a new round and confirm that "
+                    "round; do not present the old record as current"
+                ),
+            )]
+        if current_validity == "unknown":
+            # S-06: the closed-service gate validates the fixed artifacts and
+            # never opens a network request or starts the live host. A live
+            # route's current validity is therefore unknown by construction;
+            # the recorded round still passes as the fixed artifact it is,
+            # and only a known drift (stale) fails below.
+            pass
+        if scene_set_current.get("missingSceneIds"):
+            return [finding(
+                "G5.scene_set_coverage",
+                "G5 preview: the confirmed scene-set record reports missing "
+                "required scenes: "
+                + ", ".join(scene_set_current["missingSceneIds"]),
+                owner=owner,
+                expected="every required scene checked",
+                actual="missing: "
+                + ", ".join(scene_set_current["missingSceneIds"]),
+                repair="Re-run the round and mark every required scene checked",
+            )]
+        if scene_set_current.get("selectionPending"):
+            return [finding(
+                "G5.scene_set_selection",
+                "G5 preview: the scene-set confirmation has no selected "
+                "direction; a pending selection cannot satisfy G5",
+                owner=owner,
+                expected="selected direction with complete required coverage",
+                actual="selectionPending=true",
+                repair="Select a direction, check its scenes and confirm again",
+            )]
     if fact_findings and fact_findings[0].rule_id in {
         "G5.preview_unreadable",
         "G5.invalid_confirm_record",

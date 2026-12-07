@@ -158,7 +158,8 @@ def _valid_snapshot() -> dict[str, object]:
                 },
             ),
             "preview": _assertion(
-                "execution.preview", {"state": "absent", "round": None}
+                "execution.preview",
+                {"state": "absent", "round": None, "sceneSet": None},
             ),
             "repair": _assertion(
                 "execution.repair",

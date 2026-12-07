@@ -1161,3 +1161,90 @@ body.dpb-tool-ruler .dpb-draw-layer { pointer-events: auto; cursor: crosshair; }
   .dpb-modal-scrim { backdrop-filter: none; }
   .dpb-toast { background: var(--dpb-ink); backdrop-filter: none; }
 }
+
+/* T-172/T-173 scene navigation: explicit inspection, no new decision UI. */
+.dpb-scene-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 6px 16px;
+  background: var(--dpb-surface);
+  color: var(--dpb-ink);
+  border-bottom: 1px solid var(--dpb-line);
+  font-size: var(--dpb-text-xs);
+  flex: 0 0 auto;
+}
+.dpb-scene-strip .dpb-scene-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.dpb-scene-strip .dpb-scene-label {
+  color: var(--dpb-soft);
+  font-weight: 600;
+}
+.dpb-scene-strip .dpb-scene-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+.dpb-scene-strip .dpb-scene-feedback-label {
+  color: var(--dpb-soft);
+  font-weight: 600;
+}
+.dpb-scene-strip #dpb-scene-feedback {
+  width: 220px;
+  min-height: 26px;
+  max-height: 72px;
+  padding: 4px 8px;
+  border-radius: var(--dpb-radius-sm);
+  border: 1px solid var(--dpb-line-strong);
+  background: var(--dpb-elev);
+  color: var(--dpb-ink);
+  font: inherit;
+  resize: vertical;
+}
+.dpb-scene-strip #dpb-scene-feedback:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+.dpb-scene-strip button {
+  padding: 3px 10px;
+  border-radius: var(--dpb-radius-sm);
+  border: 1px solid var(--dpb-line-strong);
+  background: var(--dpb-elev);
+  color: var(--dpb-ink);
+  font-size: var(--dpb-text-xs);
+  cursor: pointer;
+}
+.dpb-scene-strip button[aria-pressed="true"] {
+  background: var(--dpb-accent);
+  color: var(--dpb-accent-ink);
+  border-color: var(--dpb-accent);
+}
+.dpb-scene-strip button:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+.dpb-scene-strip button[aria-current="true"] {
+  outline: 2px solid var(--dpb-accent);
+  outline-offset: 1px;
+}
+.dpb-scene-strip #dpb-scene-status[data-phase="blocked"] {
+  color: var(--dpb-danger);
+}
+.dpb-scene-strip #dpb-scene-status[data-phase="active"] {
+  color: var(--dpb-success);
+}
+.dpb-scene-strip #dpb-scene-coverage {
+  color: var(--dpb-soft);
+}
+
+@media (max-width: 720px) {
+  .dpb-scene-strip { gap: 6px 8px; padding: 6px 10px; }
+  .dpb-scene-strip .dpb-scene-actions { margin-inline-start: 0; }
+}

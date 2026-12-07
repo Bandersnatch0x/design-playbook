@@ -32,7 +32,7 @@ _PKG_ROOT = Path(__file__).resolve().parent.parent
 if str(_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(_PKG_ROOT))
 
-from design_playbook.mcp.preview.integrity import confirm_name  # noqa: E402
+from design_playbook.mcp.preview.integrity import confirm_name, decision_name  # noqa: E402
 from design_playbook.scripts._diagnostics import Finding, finding  # noqa: E402
 from design_playbook.scripts.dd_entries import (  # noqa: E402
     ADAPTER_HANDLE,
@@ -846,6 +846,112 @@ def _positive_dd_checks(pointback_text: str | None) -> list[Finding]:
     return errs
 
 
+def _scene_set_entry(preview_dir: Path, round_n: int) -> dict | None:
+    """Read a schema-v2 scene-set decision entry for the preview link."""
+    path = preview_dir / decision_name(round_n)
+    try:
+        entry = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if isinstance(entry, dict) and entry.get("schema_version") == 2:
+        return entry
+    return None
+
+
+def _scene_set_dd_link_checks(
+        entry: DDEntry, confirm: dict, preview_dir: Path,
+        round_n: int, confirm_path: Path) -> list[Finding]:
+    """A scene-set confirm's frozen direction->candidate mapping must agree.
+
+    The check rides the existing preview-link diagnostic (no new gate): when a
+    confirmation carries ``ddSelection``, its entry id, its mapped candidate and
+    the DD entry's own ``selection.candidate`` must all be the same frozen
+    candidate. A DD entry written as A while the user selected direction B is
+    the observable mismatch this exists for.
+    """
+    if confirm.get("scene_set_schema_version") != 1:
+        return []
+    selection = confirm.get("ddSelection")
+    if not isinstance(selection, dict):
+        # A scene-set confirm without a DD selection cannot stand in for a
+        # DD direction confirmation (P-16); it is not a legacy confirm.
+        return [finding(
+            "G10.preview_link_broken",
+            f"G10 decisions: {entry.id} confirmation rides "
+            f"{confirm_path.name} but the collection has no ddSelection; a "
+            "non-DD scene-set confirm cannot confirm a DD direction",
+            owner=_fmt(entry.id),
+            expected="a scene-set confirm bound to this DD entry",
+            actual="ddSelection is null",
+            repair=(
+                "Bind the collection to this DD entry (ddBinding) and confirm "
+                "the selected direction, or link the DD to the confirmation "
+                "that actually recorded it"
+            ),
+        )]
+    snapshot_path = preview_dir / f"scene-set-round-{round_n}.json"
+    try:
+        snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        declaration = snapshot["declaration"]
+        frozen = declaration["ddBinding"]["candidateByDirection"]
+        frozen_entry = declaration["ddBinding"]["entryId"]
+    except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError):
+        return [finding(
+            "G10.preview_link_broken",
+            f"G10 decisions: {entry.id} confirmation rides "
+            f"preview-round-{round_n} but its scene-set snapshot is missing "
+            "or unreadable, so the DD mapping cannot be verified",
+            owner=_fmt(entry.id),
+            expected=f"preview/{snapshot_path.name} with ddBinding",
+            actual="missing or unreadable",
+            repair="Restore the scene-set snapshot or re-run the round",
+        )]
+    errs: list[Finding] = []
+    actual_entry = selection.get("entryId")
+    if actual_entry != entry.id or frozen_entry != entry.id:
+        errs.append(finding(
+            "G10.preview_link_broken",
+            f"G10 decisions: {entry.id} links {confirm_path.name} but the "
+            f"confirmed collection is bound to DD entry {actual_entry!r} "
+            f"(frozen {frozen_entry!r})",
+            owner=_fmt(entry.id),
+            expected=f"ddSelection.entryId {entry.id}",
+            actual=repr(actual_entry),
+            repair="Link the DD entry to the collection it actually confirmed",
+        ))
+        return errs
+    direction_id = selection.get("directionId")
+    candidate_id = selection.get("candidateId")
+    mapped = frozen.get(direction_id) if isinstance(direction_id, str) else None
+    if candidate_id != mapped:
+        errs.append(finding(
+            "G10.preview_link_broken",
+            f"G10 decisions: {entry.id} confirmation maps direction "
+            f"{direction_id!r} to candidate {mapped!r}, but ddSelection names "
+            f"{candidate_id!r} — the frozen mapping and selection disagree",
+            owner=_fmt(entry.id),
+            expected=f"candidate {mapped!r} for direction {direction_id!r}",
+            actual=repr(candidate_id),
+            repair="Use the frozen candidateByDirection value in ddSelection",
+        ))
+        return errs
+    recorded = entry.selection.get("candidate", "").strip()
+    if recorded != candidate_id:
+        errs.append(finding(
+            "G10.preview_link_broken",
+            f"G10 decisions: {entry.id} records selection.candidate "
+            f"{recorded!r}, but the user confirmed direction {direction_id!r} "
+            f"mapped to candidate {candidate_id!r} — the DD entry must record "
+            "the confirmed candidate",
+            owner=_fmt(entry.id),
+            expected=f"selection.candidate {candidate_id}",
+            actual=repr(recorded),
+            repair="Write the confirmed candidate from the transaction "
+                   "ddSelection; a direction button is not the final choice",
+        ))
+    return errs
+
+
 def _preview_link_checks(
         entries: list[DDEntry],
         preview_dir: Path | None) -> list[Finding]:
@@ -885,6 +991,76 @@ def _preview_link_checks(
                 repair="Fix the confirm record (G5 owns its integrity)",
             ))
             continue
+        scene_set_confirm = (
+            isinstance(data, dict) and "scene_set_schema_version" in data
+        )
+        if (
+            _scene_set_entry(preview_dir, round_n) is not None
+            or scene_set_confirm
+        ):
+            # A scene-set confirmation is only effective when the shared
+            # transaction reader accepts it: owner-recomputed record, log
+            # digest and report_ref/round all agree (P-16). A scene-set
+            # confirm whose v2 decision entry is missing or damaged still
+            # takes this path, so it cannot fall back to the legacy linkage
+            # (S-07).
+            from design_playbook.mcp.preview import transaction as transaction_module
+            from design_playbook.mcp.preview import scene_set as scene_set_module
+
+            try:
+                record = transaction_module.load_scene_set_confirm(
+                    preview_dir, round_n
+                )
+            except (
+                transaction_module.ConfirmRecordError,
+                transaction_module.TransactionConflict,
+                scene_set_module.SceneSetReadError,
+                OSError,
+                ValueError,
+            ) as exc:
+                errs.append(finding(
+                    "G10.preview_link_broken",
+                    f"G10 decisions: {entry.id} links {confirm_path.name} "
+                    f"but the scene-set confirm is not effective: {exc}",
+                    owner=_fmt(entry.id),
+                    expected=(
+                        "confirm matching the scene-set decision entry, its "
+                        "round/report_ref and the canonical log block"
+                    ),
+                    actual=str(exc),
+                    repair=(
+                        "Re-run the scene-set round or restore its decision, "
+                        "confirm and log artifacts"
+                    ),
+                ))
+                continue
+            if record is None:
+                errs.append(finding(
+                    "G10.preview_link_broken",
+                    f"G10 decisions: {entry.id} links {confirm_path.name} "
+                    "but the scene-set confirmation is missing",
+                    owner=_fmt(entry.id),
+                    expected=f"preview/{confirm_name(round_n)}",
+                    actual="missing",
+                    repair="Complete the scene-set round and confirm it",
+                ))
+                continue
+            if record.get("decision_id") != decision_id:
+                errs.append(finding(
+                    "G10.preview_link_broken",
+                    f"G10 decisions: {entry.id} links decision_id "
+                    f"{decision_id} but the effective scene-set confirm "
+                    f"carries {record.get('decision_id')!r}",
+                    owner=_fmt(entry.id),
+                    expected=f"decision_id {decision_id}",
+                    actual=repr(record.get("decision_id")),
+                    repair="Link the entry to the transaction that confirmed it",
+                ))
+                continue
+            errs += _scene_set_dd_link_checks(
+                entry, record, preview_dir, round_n, confirm_path
+            )
+            continue
         if not isinstance(data, dict) or data.get("decision_id") != decision_id:
             actual = (
                 data.get("decision_id") if isinstance(data, dict) else None
@@ -900,6 +1076,10 @@ def _preview_link_checks(
                 repair="Link the entry to the transaction that confirmed "
                        "it (via: preview-round-<n> decision_id:<id>)",
             ))
+            continue
+        errs += _scene_set_dd_link_checks(
+            entry, data, preview_dir, round_n, confirm_path
+        )
     return errs
 
 

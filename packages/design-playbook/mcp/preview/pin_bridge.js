@@ -899,6 +899,9 @@
         selector: selector,
         tag: el.tagName.toLowerCase(),
         rect: { x: er.left, y: er.top, w: er.width, h: er.height },
+        viewport: { width: window.innerWidth, height: window.innerHeight,
+                    dpr: window.devicePixelRatio || 1 },
+        scroll: { x: window.scrollX, y: window.scrollY },
       },
     }, "*");
     reportVisualSelection(el, false);
@@ -1191,7 +1194,12 @@
     var pts = livePts;
     cancelLiveStroke();
     if (pts.length >= 4) {
-      parent.postMessage({ dpbDrawStroke: { points: pts } }, "*");
+      parent.postMessage({ dpbDrawStroke: {
+        points: pts,
+        viewport: { width: window.innerWidth, height: window.innerHeight,
+                    dpr: window.devicePixelRatio || 1 },
+        scroll: { x: window.scrollX, y: window.scrollY },
+      } }, "*");
     }
   }, true);
 
@@ -1242,6 +1250,447 @@
     });
   }
 
+  // ---- scene activation protocol (T-173) ----
+  // The bridge is the only observer inside the frame. It activates declared
+  // bridge keys, evaluates the declared DOM checks, and seals/invalidates the
+  // resulting state epoch. A host that changes a declared state must call
+  // window.DPBSceneBridge.invalidate() first; a change the bridge can see (the
+  // checks stop matching) invalidates the epoch permanently either way.
+  var SCENE_PROTOCOL_VERSION = 1;
+  var SCENE_ACTIVATION_TIMEOUT_MS = 5000;
+  var scene = {
+    binding: null,
+    scene: null,
+    activation: null,
+    epoch: 0,
+    active: false,
+    activating: false,
+    observer: null,
+    settled: null
+  };
+
+  function scenePost(payload) {
+    payload.protocolVersion = SCENE_PROTOCOL_VERSION;
+    // The parent routes one envelope per message type. The child speaks the
+    // same protocol it accepts from the parent (``dpbScene`` on the way in),
+    // mirrored out as typed envelopes so a forged generic message cannot be
+    // mistaken for a receipt.
+    var envelope = "";
+    if (payload.type === "activation") envelope = "dpbSceneActivation";
+    else if (payload.type === "state") envelope = "dpbSceneState";
+    else if (payload.type === "invalidate") envelope = "dpbSceneInvalidation";
+    if (!envelope) return;
+    // A frame torn down by the shell can run its pagehide handler after the
+    // window proxy is detached; there is no parent to notify then.
+    if (!window.parent || window.parent === window) return;
+    var message = {};
+    message[envelope] = payload;
+    try { parent.postMessage(message, "*"); } catch (err) {}
+  }
+
+  function sceneBindingMatches(candidate) {
+    if (!scene.binding || !candidate || typeof candidate !== "object") return false;
+    var keys = ["setId", "revision", "setDigest", "round", "sceneId", "sourceId",
+      "sourceHash", "routeUrl", "activationId"];
+    for (var i = 0; i < keys.length; i++) {
+      if (String(candidate[keys[i]] == null ? "" : candidate[keys[i]]) !==
+          String(scene.binding[keys[i]] == null ? "" : scene.binding[keys[i]])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function sceneRouteMatches(candidate) {
+    var declared = String((candidate && candidate.routeUrl) || "");
+    if (!declared) return true;
+    var current = String(location.href).split("#")[0];
+    return current === declared;
+  }
+
+  function stopSceneObserver() {
+    if (scene.observer) {
+      scene.observer.disconnect();
+      scene.observer = null;
+    }
+  }
+
+  function evaluateChecks(checks) {
+    var observations = [];
+    for (var i = 0; i < (checks || []).length; i++) {
+      var check = checks[i] || {};
+      var el = null;
+      try {
+        el = document.querySelector(String(check.selector || ""));
+      } catch (err) {
+        el = null;
+      }
+      var matched = false;
+      var observed = null;
+      if (el) {
+        if (check.kind === "visible") {
+          var style = window.getComputedStyle(el);
+          var rects = el.getClientRects ? el.getClientRects() : [];
+          matched = !!(rects && rects.length) &&
+            style.display !== "none" && style.visibility !== "hidden" &&
+            Number(style.opacity == null ? "1" : style.opacity) > 0;
+          observed = matched;
+        } else if (check.kind === "text") {
+          var text = String(el.textContent == null ? "" : el.textContent).trim();
+          matched = text === String(check.equals == null ? "" : check.equals);
+          observed = text.slice(0, 200);
+        } else if (check.kind === "attribute") {
+          var name = String(check.name || "");
+          var value = el.getAttribute(name);
+          matched = value === String(check.equals == null ? "" : check.equals);
+          observed = value == null ? null : String(value).slice(0, 200);
+        }
+      }
+      observations.push({ checkIndex: i, matched: matched, observed: observed });
+    }
+    return observations;
+  }
+
+  function checksHold(observations) {
+    for (var i = 0; i < observations.length; i++) {
+      if (!observations[i].matched) return false;
+    }
+    return true;
+  }
+
+  function sceneActivationReply(requestId, status, reason, observations, epoch) {
+    scenePost({
+      type: "activation",
+      binding: scene.binding,
+      requestId: requestId,
+      status: status,
+      stateEpoch: epoch,
+      observations: observations || [],
+      reason: reason || ""
+    });
+  }
+
+  function sceneInvalidate(reason) {
+    if (!scene.binding) return false;
+    var wasActive = scene.active || scene.activating;
+    if (!wasActive) return false;
+    var epoch = scene.epoch;
+    scene.active = false;
+    scene.activating = false;
+    stopSceneObserver();
+    scene.epoch = epoch + 1;
+    if (scene.settled) {
+      scene.settled("failed", String(reason || "host-invalidated"),
+        evaluateChecks(scene.activation && scene.activation.checks), epoch);
+    }
+    scenePost({
+      type: "invalidate",
+      binding: scene.binding,
+      stateEpoch: epoch,
+      reason: String(reason || "host-invalidated")
+    });
+    return true;
+  }
+
+  function startSceneObserver() {
+    if (typeof MutationObserver !== "function") return;
+    scene.observer = new MutationObserver(function () {
+      if (!scene.active || !scene.activation) return;
+      var observations = evaluateChecks(scene.activation.checks);
+      if (!checksHold(observations)) {
+        scenePost({
+          type: "invalidate",
+          binding: scene.binding,
+          stateEpoch: scene.epoch,
+          reason: "check-deviated"
+        });
+        scene.active = false;
+        stopSceneObserver();
+      }
+    });
+    scene.observer.observe(document.documentElement, {
+      subtree: true, childList: true, attributes: true, characterData: true
+    });
+  }
+
+  function whenDocumentReady(callback) {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", callback, { once: true });
+    } else {
+      callback();
+    }
+  }
+
+  function sceneActivate(request) {
+    var binding = request.binding || {};
+    var activation = request.activation || {};
+    stopSceneObserver();
+    if (scene.settled) scene.settled("failed", "superseded", [], scene.epoch);
+    scene = {
+      binding: binding,
+      scene: request.scene || {},
+      activation: activation,
+      epoch: 1,
+      active: false,
+      activating: true,
+      observer: null,
+      settled: null
+    };
+    var requestId = String(request.requestId || "");
+    if (!requestId) {
+      return;
+    }
+    // Local "activating" state only: scenePost has no envelope for it, so
+    // posting here would be a silent no-op (S-10).
+    var done = false;
+    function finish(status, reason, observations, epoch) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      scene.activating = false;
+      if (status === "active") {
+        scene.active = true;
+        startSceneObserver();
+      }
+      sceneActivationReply(requestId, status, reason, observations || [],
+                           epoch == null ? scene.epoch : epoch);
+    }
+    scene.settled = finish;
+    var timer = setTimeout(function () {
+      finish("failed", "activation-timeout", [],
+             scene.epoch);
+      scene.activating = false;
+      scene.active = false;
+      stopSceneObserver();
+    }, SCENE_ACTIVATION_TIMEOUT_MS);
+
+    if (!sceneRouteMatches(binding)) {
+      finish("failed", "route-mismatch", [], scene.epoch);
+      return;
+    }
+    var handler = null;
+    if (activation.kind === "bridge") {
+      var handlers = window.DPB_SCENE_HANDLERS;
+      handler = handlers && handlers[String(activation.key || "")];
+      if (typeof handler !== "function") {
+        finish("failed", "handler-missing", [], scene.epoch);
+        return;
+      }
+    }
+    function runChecks() {
+      if (done) return;
+      var observations = evaluateChecks(activation.checks);
+      finish(checksHold(observations) ? "active" : "failed",
+             checksHold(observations) ? "" : "check-failed",
+             observations, scene.epoch);
+    }
+    if (!handler) {
+      whenDocumentReady(runChecks);
+      return;
+    }
+    var context = {
+      key: String(activation.key || ""),
+      scene: scene.scene,
+      invalidate: function (reason) { return sceneInvalidate(reason); },
+      active: function () { return scene.active; }
+    };
+    var returned;
+    try {
+      returned = handler(context);
+    } catch (err) {
+      finish("failed", "handler-error: " + String((err && err.message) || err),
+             [], scene.epoch);
+      return;
+    }
+    if (returned && typeof returned.then === "function") {
+      returned.then(function () { whenDocumentReady(runChecks); },
+                    function (err) {
+        finish("failed", "handler-error: " +
+               String((err && err.message) || err), [], scene.epoch);
+      });
+    } else {
+      whenDocumentReady(runChecks);
+    }
+  }
+
+  function sceneStateRequest(request) {
+    var requestId = String(request.requestId || "");
+    var purpose = String(request.purpose || "");
+    function reply(status, reason, observations, epoch) {
+      scenePost({
+        type: "state",
+        binding: scene.binding,
+        requestId: requestId,
+        stateEpoch: epoch == null ? scene.epoch : epoch,
+        purpose: purpose,
+        status: status,
+        observations: observations || [],
+        reason: reason || ""
+      });
+    }
+    if (!scene.active || !scene.binding) {
+      reply("invalid", "inactive");
+      return;
+    }
+    if (!sceneBindingMatches(request.binding)) {
+      reply("invalid", "binding-mismatch");
+      return;
+    }
+    if (String(request.expectedEpoch) !== String(scene.epoch)) {
+      reply("invalid", "epoch-mismatch");
+      return;
+    }
+    var observations = evaluateChecks(scene.activation && scene.activation.checks);
+    if (!checksHold(observations)) {
+      var deadEpoch = scene.epoch;
+      scene.active = false;
+      stopSceneObserver();
+      scene.epoch = deadEpoch + 1;
+      scenePost({
+        type: "invalidate",
+        binding: scene.binding,
+        stateEpoch: deadEpoch,
+        reason: "check-deviated"
+      });
+      reply("invalid", "check-failed", observations, deadEpoch);
+      return;
+    }
+    reply("valid", "", observations);
+    if (purpose === "leave" || purpose === "submit") {
+      // The receipt marks the observation cutoff: no later message of this
+      // activation may edit or claim state again.
+      scene.active = false;
+      stopSceneObserver();
+    }
+  }
+
+  function handleSceneMessage(message) {
+    if (!message) return;
+    if (message.protocolVersion !== SCENE_PROTOCOL_VERSION) {
+      if (message.type === "activate" && message.requestId) {
+        sceneActivationReply(String(message.requestId), "failed",
+                             "unsupported-protocol", [], 0);
+      }
+      return;
+    }
+    if (message.type === "activate") {
+      sceneActivate(message);
+      return;
+    }
+    if (message.type === "state") {
+      sceneStateRequest(message);
+    }
+    if (message.type === "replay") {
+      sceneReplayRequest(message);
+    }
+  }
+
+  // Replay a scene's sealed edit segments in this fresh activation. This path
+  // applies the recorded values only: it never files a change receipt and never
+  // creates a new edit segment, so a revisit does not earn extra floor credit.
+  function sceneReplayRequest(request) {
+    var requestId = String(request.requestId || "");
+    function reply(status, segments, reason) {
+      parent.postMessage({ dpbSceneReplayResult: {
+        protocolVersion: SCENE_PROTOCOL_VERSION,
+        requestId: requestId,
+        binding: scene.binding,
+        status: status,
+        segments: segments || [],
+        reason: reason || ""
+      } }, "*");
+    }
+    if (!scene.active || !scene.binding) {
+      reply("failed", [], "inactive");
+      return;
+    }
+    if (!sceneBindingMatches(request.binding)) {
+      reply("failed", [], "binding-mismatch");
+      return;
+    }
+    var segments = Array.isArray(request.segments) ? request.segments : [];
+    var results = [];
+    var failure = "";
+    for (var i = 0; i < segments.length; i++) {
+      var segment = segments[i] || {};
+      var edits = Array.isArray(segment.edits) ? segment.edits : [];
+      var segmentFailure = "";
+      for (var j = 0; j < edits.length; j++) {
+        var edit = edits[j] || {};
+        var target = findEl(String(edit.locator || edit.selector || ""));
+        if (!target) {
+          segmentFailure = "target-missing:" + String(edit.locator || "");
+          break;
+        }
+        var property = String(edit.property || "");
+        var value = String(edit.value == null ? edit.newValue : edit.value);
+        if (!/^[A-Za-z-]{1,64}$/.test(property)) {
+          segmentFailure = "invalid-property:" + property;
+          break;
+        }
+        // The recorded oldValue is the sealed segment's proof. A frame whose
+        // current value no longer matches it is not the state the record
+        // describes, so replay fails closed instead of overwriting (F16).
+        if (edit.oldValue !== undefined && edit.oldValue !== null) {
+          var expected = String(edit.oldValue).trim();
+          var current = "";
+          try {
+            current = String(target.style.getPropertyValue(property) || "").trim();
+          } catch (err) {
+            current = "";
+          }
+          if (current !== expected) {
+            segmentFailure = "old-value-mismatch:" +
+              String(edit.locator || "");
+            break;
+          }
+        }
+        try {
+          target.style.setProperty(property, value);
+        } catch (err) {
+          segmentFailure = "apply-failed:" + property;
+          break;
+        }
+      }
+      results.push({
+        wrapperHash: String(segment.wrapperHash || ""),
+        status: segmentFailure ? "failed" : "restored",
+        reason: segmentFailure
+      });
+      if (segmentFailure && !failure) {
+        failure = segmentFailure;
+        break;
+      }
+    }
+    if (!failure) {
+      var observations = evaluateChecks(scene.activation && scene.activation.checks);
+      if (!checksHold(observations)) {
+        failure = "check-failed";
+      }
+    }
+    reply(failure ? "failed" : "restored", results, failure);
+  }
+
+  window.DPBSceneBridge = {
+    version: SCENE_PROTOCOL_VERSION,
+    invalidate: function (reason) { return sceneInvalidate(reason); },
+    active: function () { return !!scene.active; },
+    epoch: function () { return scene.epoch; }
+  };
+
+  window.addEventListener("pagehide", function () {
+    if (scene.active) sceneInvalidate("document-unload");
+  });
+  window.addEventListener("beforeunload", function () {
+    if (scene.active) sceneInvalidate("document-unload");
+  });
+  window.addEventListener("hashchange", function () {
+    if (scene.active) sceneInvalidate("route-change");
+  });
+  window.addEventListener("popstate", function () {
+    if (scene.active) sceneInvalidate("route-change");
+  });
+
   document.addEventListener("keydown", function (e) {
     var el = e.target;
     if (e.isComposing || e.keyCode === 229 || e.repeat || e.altKey || e.defaultPrevented) return;
@@ -1265,6 +1714,10 @@
     if (e.source !== window.parent) return;
     var data = e.data;
     if (!data) return;
+    if (data.dpbScene) {
+      handleSceneMessage(data.dpbScene);
+      return;
+    }
     if (data.dpbPinState) {
       // #56: parent is the single owner of the pin state.
       pinOn = !!data.dpbPinState.on;
@@ -1298,6 +1751,18 @@
         return;
       }
       if (edit.type === "set-style" || edit.type === "resize" || edit.type === "move") {
+        // A scene bridge must not mutate DOM after its epoch was invalidated
+        // or its activation blocked. A supplied SceneBinding/epoch must also
+        // match the live activation (F51/R04).
+        if (scene.binding && (
+            !scene.active ||
+            (edit.binding && !sceneBindingMatches(edit.binding)) ||
+            (edit.stateEpoch != null && Number(edit.stateEpoch) !== scene.epoch)
+        )) {
+          parent.postMessage({ dpbVisualEditRejected: { requestId: edit.requestId,
+            code: "visual_scene_inactive" } }, "*");
+          return;
+        }
         var target = edit.selector ? findEl(String(edit.selector)) : visualSelectedEl;
         var mutations = edit.changes || [{ property: String(edit.property || ""), value: String(edit.value == null ? "" : edit.value) }];
         if (edit.type === "resize") {
@@ -1393,5 +1858,6 @@
   // Ask the parent for a pin-state resend after (re)load so a refresh never
   // strands the bridge in the wrong mode.
   parent.postMessage({ dpbPinHello: true }, "*");
+  parent.postMessage({ dpbSceneHello: { protocolVersion: SCENE_PROTOCOL_VERSION } }, "*");
 })();
 </script>

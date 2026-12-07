@@ -613,6 +613,16 @@ integrity authority. Authorization to implement is not a completion claim:
 delivery still requires the ticket's full repository gates, unweakened
 assertions, and a two-axis review.
 
+## Amendment (2026-12-04): 多场景 Preview 具名例外
+
+维护者已明确批准启动多场景 Preview，并委托按推荐路径完成实施决策。
+[ADR-0051](0051-multiscene-preview.md) 单独记录该能力的范围、排除项和验收边界。
+它只扩展既有 Preview 的场景集合、激活、批注、覆盖和修改重审契约，
+明确记录新集合协议对 G5 的增量条件，不修改 ADR-0008 feedback floor。
+本例外不整体解除本 ADR、ADR-0047 或 ADR-0048 的冻结，不扩展独立的
+资产列表试点或开放完整 Console/Workbench 迁移，不授予任何 Git 发布动作。
+授权不等于实现或验收通过；独立前置评审及功能验收仍未完成。
+
 ## Release authorization
 
 The gate above requires a separate maintainer decision for each release. The

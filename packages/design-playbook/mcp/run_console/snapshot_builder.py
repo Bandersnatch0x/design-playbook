@@ -100,6 +100,7 @@ _REASON_MESSAGES = {
     "partial-write": "The source was observed during a partial write.",
     "invariant-violation": "Current source records violate an invariant.",
     "source-changed-during-build": "The source changed during the build.",
+    "preview-source-changed": "A recorded preview source no longer matches the current source.",
 }
 
 _TIMESTAMP_PATTERN = re.compile(
@@ -560,32 +561,120 @@ class _Builder:
     def _project_preview(self, facts: RunFacts) -> None:
         snapshot = facts.preview
         if snapshot is None or not snapshot.occurred:
-            preview_result: dict[str, Any] = {"state": "absent", "round": None}
-        else:
-            confirm = snapshot.canonical_current_confirm
-            if (
-                confirm is not None
-                and isinstance(confirm.data, dict)
-                and confirm.data.get("aborted") is True
-            ):
-                preview_state = "aborted"
-            elif (
-                confirm is not None
-                and confirm.valid
-                # Parity spec section 2 (execution.preview): a prototype
-                # hash mismatch reported by the integrity owner can never
-                # be upgraded to a confirmed state.
-                and confirm.prototype_status != "mismatch"
-            ):
-                preview_state = "confirmed"
-            elif confirm is not None:
-                preview_state = "invalid"
-            else:
-                preview_state = "open"
-            preview_result = {
-                "state": preview_state,
-                "round": snapshot.current_round,
+            preview_result: dict[str, Any] = {
+                "state": "absent", "round": None, "sceneSet": None,
             }
+            self._draft("execution.preview", (_REF_PREVIEW,), "known", preview_result)
+            return
+        scene = snapshot.scene_set_current
+        if scene is not None:
+            source_summary = ", ".join(
+                f"{item['sourceId']}={item['sourceHash'][:12]}"
+                for item in (scene.get("sourceVersions") or [])
+                if isinstance(item, dict)
+                and isinstance(item.get("sourceId"), str)
+                and isinstance(item.get("sourceHash"), str)
+            ) or "none"
+            if scene["recordedValidity"] != "valid":
+                context = []
+                if scene.get("setId"):
+                    context.append(f"set {scene['setId']}")
+                if scene.get("revision") is not None:
+                    context.append(f"revision {scene['revision']}")
+                if snapshot.current_round is not None:
+                    context.append(f"round {snapshot.current_round}")
+                prefix = (
+                    "Recorded scene set " + ", ".join(context) + ": "
+                    if context else ""
+                )
+                self._draft_inconsistent(
+                    "execution.preview",
+                    (_REF_PREVIEW,),
+                    prefix
+                    + "the scene-set record is incomplete or corrupt"
+                    + f"; recorded sources: {source_summary}.",
+                )
+                return
+            if scene["currentValidity"] == "stale":
+                # A known drift keeps the verified record context as a
+                # state=invalid result; only unknown/inconsistent force
+                # result=null (P-09).
+                self._draft_stale(
+                    "execution.preview",
+                    (_REF_PREVIEW,),
+                    "preview-source-changed",
+                    (
+                        "Recorded scene set "
+                        f"{scene['setId']} revision {scene['revision']} "
+                        f"round {snapshot.current_round}: a recorded source "
+                        "no longer matches the current source."
+                    ),
+                    result={
+                        "state": "invalid",
+                        "round": snapshot.current_round,
+                        "sceneSet": scene,
+                    },
+                )
+                return
+            if scene["currentValidity"] == "unknown":
+                self._draft_unknown(
+                    "execution.preview", (_REF_PREVIEW,),
+                    "dependency-unavailable",
+                    message=(
+                        "Recorded scene set "
+                        f"{scene['setId']} revision {scene['revision']} "
+                        f"round {snapshot.current_round}; selected direction: "
+                        + (str(scene.get("selectedDirectionId")) or "none")
+                        + "; selection pending: "
+                        + ("true" if scene.get("selectionPending") else "false")
+                        + "; required scenes: "
+                        + ", ".join(scene["requiredSceneIds"])
+                        + "; not selected: "
+                        + ", ".join(scene["notSelectedSceneIds"])
+                        + "; missing scenes: "
+                        + (", ".join(scene.get("missingSceneIds") or []) or "none")
+                        + "; recorded confirmed: "
+                        + ("true" if scene.get("recordedConfirmed") else "false")
+                        + f"; recorded sources: {source_summary}"
+                        + ". A recorded source is not observable now, so the "
+                        "record is context only."
+                    ),
+                )
+                return
+            preview_result = {
+                "state": "confirmed" if scene["recordedConfirmed"] else "open",
+                "round": snapshot.current_round,
+                "sceneSet": scene,
+            }
+            self._draft("execution.preview", (_REF_PREVIEW,), "known", preview_result)
+            return
+        confirm = snapshot.canonical_current_confirm
+        if (
+            confirm is not None
+            and isinstance(confirm.data, dict)
+            and confirm.data.get("aborted") is True
+        ):
+            preview_state = "aborted"
+        elif (
+            confirm is not None
+            and confirm.valid
+            # Parity spec section 2 (execution.preview): a prototype
+            # hash mismatch reported by the integrity owner can never
+            # be upgraded to a confirmed state.
+            and confirm.prototype_status != "mismatch"
+        ):
+            preview_state = "confirmed"
+        elif confirm is not None:
+            preview_state = "invalid"
+        else:
+            preview_state = "open"
+        preview_result = {
+            "state": preview_state,
+            "round": snapshot.current_round,
+            # A legacy round has no scene-set projection; the key is present
+            # and null so the shape never depends on the round kind (P-09).
+            "sceneSet": None,
+        }
         self._draft("execution.preview", (_REF_PREVIEW,), "known", preview_result)
 
     def _project_repair(self, facts: RunFacts) -> str:
@@ -928,7 +1017,8 @@ class _Builder:
         )
 
     def _draft_unknown(
-        self, assertion_id: str, refs: tuple[str, ...], code: str
+        self, assertion_id: str, refs: tuple[str, ...], code: str,
+        *, message: str | None = None,
     ) -> None:
         self._drafts.append(
             _DraftAssertion(
@@ -937,7 +1027,45 @@ class _Builder:
                 "unknown",
                 None,
                 _ReasonSkeleton(
-                    code, _REASON_MESSAGES[code], tuple(sorted(refs)), ()
+                    code, message or _REASON_MESSAGES[code],
+                    tuple(sorted(refs)), ()
+                ),
+            )
+        )
+
+    def _draft_stale(
+        self, assertion_id: str, refs: tuple[str, ...], code: str, message: str,
+        *, result: Any = None,
+    ) -> None:
+        self._drafts.append(
+            _DraftAssertion(
+                assertion_id,
+                tuple(sorted(refs)),
+                "stale",
+                result,
+                _ReasonSkeleton(code, message, tuple(sorted(refs)), ()),
+            )
+        )
+
+    def _draft_inconsistent(
+        self, assertion_id: str, refs: tuple[str, ...], message: str
+    ) -> None:
+        self._drafts.append(
+            _DraftAssertion(
+                assertion_id,
+                tuple(sorted(refs)),
+                "inconsistent",
+                None,
+                _ReasonSkeleton(
+                    "invariant-violation",
+                    message,
+                    tuple(sorted(refs)),
+                    (
+                        {
+                            "sourceRef": _REF_PREVIEW,
+                            "summary": message,
+                        },
+                    ),
                 ),
             )
         )
@@ -968,6 +1096,7 @@ class _Builder:
             "occurrenceSources": sorted(snapshot.occurrence_sources),
             "currentRound": snapshot.current_round,
             "facts": [fact.code for fact in snapshot.facts],
+            "sceneSet": snapshot.scene_set_current,
         }
 
     def _owner_read_digest(self, capture: _Capture, *, chain: str) -> str:

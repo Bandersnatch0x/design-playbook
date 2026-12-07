@@ -196,12 +196,86 @@ def _script_safe(value: str) -> str:
     return value.replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
 
+def _render_scene_nav(config: dict[str, Any]) -> str:
+    """Server-render the scene navigation chrome (no decision authority).
+
+    Directions are a radiogroup-like button group; scenes are a group whose
+    direction-specific entries start hidden until their direction is chosen.
+    The check action is explicit and disabled until the scene is active. The
+    client shell owns phases, activation and receipts; this markup only gives
+    it stable, keyboard-reachable hooks and the visible status slots.
+    """
+    directions = list(config.get("directions") or [])
+    scenes = list(config.get("scenes") or [])
+    directions_hidden = "" if directions else " hidden"
+    parts: list[str] = [
+        '<div class="dpb-scene-strip" id="dpb-scene-strip" role="region" '
+        f'aria-label="{html_lib.escape(t("scene_region"))}">',
+        f'<div class="dpb-scene-group dpb-scene-directions" id="dpb-scene-directions" '
+        f'role="group" aria-label="{html_lib.escape(t("scene_directions"))}"'
+        f"{directions_hidden}>",
+        '<span class="dpb-scene-label" data-i18n="scene_directions">'
+        f'{html_lib.escape(t("scene_directions"))}</span>',
+    ]
+    for direction in directions:
+        parts.append(
+            '<button type="button" class="dpb-scene-dir" '
+            f'data-direction-id="{html_lib.escape(direction["id"], quote=True)}" '
+            'aria-pressed="false">'
+            f'{html_lib.escape(direction["label"])}</button>'
+        )
+    parts.append("</div>")
+    parts.append(
+        '<div class="dpb-scene-group dpb-scene-list" id="dpb-scene-list" '
+        f'role="group" aria-label="{html_lib.escape(t("scene_scene_list"))}">'
+        '<span class="dpb-scene-label" data-i18n="scene_scene_list">'
+        f'{html_lib.escape(t("scene_scene_list"))}</span>'
+    )
+    for scene in scenes:
+        direction_id = scene.get("directionId")
+        hidden = " hidden" if direction_id is not None else ""
+        current = scene["id"] == config.get("initialSceneId")
+        parts.append(
+            '<button type="button" class="dpb-scene-btn" '
+            f'data-scene-id="{html_lib.escape(scene["id"], quote=True)}" '
+            f'data-direction-id="'
+            f'{html_lib.escape(direction_id or "", quote=True)}"'
+            f'{hidden} aria-pressed="{"true" if current else "false"}">'
+            f'{html_lib.escape(scene["label"])}</button>'
+        )
+    parts.append("</div>")
+    parts.append(
+        '<div class="dpb-scene-actions">'
+        '<label class="dpb-scene-feedback-label" for="dpb-scene-feedback" '
+        'data-i18n="scene_feedback_label">'
+        f'{html_lib.escape(t("scene_feedback_label"))}</label>'
+        '<textarea id="dpb-scene-feedback" rows="1" '
+        'data-i18n-placeholder="scene_feedback_placeholder" '
+        f'placeholder="{html_lib.escape(t("scene_feedback_placeholder"), quote=True)}" '
+        'disabled></textarea>'
+        '<button type="button" id="dpb-scene-check" aria-pressed="false" '
+        'disabled data-i18n="scene_check">'
+        f'{html_lib.escape(t("scene_check"))}</button>'
+        '<button type="button" id="dpb-scene-reactivate" hidden data-i18n="scene_reactivate">'
+        f'{html_lib.escape(t("scene_reactivate"))}</button>'
+        '<button type="button" id="dpb-scene-cancel-nav" hidden '
+        'data-i18n="scene_cancel_navigation">'
+        f'{html_lib.escape(t("scene_cancel_navigation"))}</button>'
+        '<span id="dpb-scene-status" role="status"></span>'
+        '<span id="dpb-scene-coverage" role="status"></span>'
+        "</div>"
+        "</div>"
+    )
+    return "".join(parts)
+
+
 def _build_control(
     round_n: int,
     summary: str,
     options: list[str],
     criteria: list[dict[str, Any]] | None = None,
     criteria_reason: str = "",
+    scene_set: dict[str, Any] | None = None,
 ) -> str:
     """Build the injected confirm control-bar HTML (ADR-0008 floor-aware).
 
@@ -315,6 +389,13 @@ def _build_control(
         {k: {"zh": _STRINGS[ZH][k], "en": _STRINGS[EN][k]}
          for k in _STRINGS[ZH]}
     )
+    scene_set_html = ""
+    scene_config: dict[str, Any] | None = None
+    if scene_set is not None:
+        from design_playbook.mcp.preview import scene_set as scene_set_contract
+
+        scene_config = scene_set_contract.browser_scene_config(scene_set)
+        scene_set_html = _render_scene_nav(scene_config)
     html_tpl, css_tpl, js_tpl, _review_tpl = _load_resources()
     react_js, react_dom_js, react_editor_js = _load_react_resources()
     shared_core = _load_shared_core()
@@ -340,6 +421,7 @@ def _build_control(
         primary_label=primary_label,
         primary_i18n=f' data-i18n="{label_key(primary_opt)}"' if label_key(primary_opt) else "",
         skip_val=html_lib.escape(t("skip"), quote=True),
+        scene_set_html=scene_set_html,
     )
 
     # ADR-0008: SKIP_LABELS in i18n.py is the single label source. Ship the
@@ -347,6 +429,10 @@ def _build_control(
     # locale keeps the frontend and transaction.py in step automatically.
     skip_labels_json = json.dumps(
         sorted(label.casefold() for label in SKIP_LABELS), ensure_ascii=False
+    )
+    scene_set_script = (
+        "<script>window.DPB_SCENE_SET = " + _js_safe(scene_config) + ";</script>\n"
+        if scene_config is not None else ""
     )
 
     return (
@@ -356,6 +442,7 @@ def _build_control(
         f"<script>window.DPB_I18N_DUAL = {dual_json};</script>\n"
         f"<script>window.DPB_SKIP_LABELS = {skip_labels_json};</script>\n"
         f"<script>window.DPB_DRAFT_KEY = {json.dumps(draft_key)};</script>\n"
+        + scene_set_script +
         # The canonical stores ride in their own block, byte-for-byte, so the
         # shell below reads through them instead of copying them. The generated
         # wire constants ride ahead of every reader for the same reason.

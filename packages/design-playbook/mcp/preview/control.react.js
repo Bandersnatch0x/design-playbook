@@ -5,10 +5,12 @@
     if (!window.React || !window.ReactDOM) throw Error("Preview editor runtime missing");
     var React = window.React, h = React.createElement;
     var mount = document.getElementById("dpb-react-editor-root");
-    var frame = document.querySelector("iframe.dpb-proto-frame");
+    function activeFrame() {
+      return document.querySelector("iframe.dpb-proto-frame");
+    }
     var root = document.getElementById("dpb-root");
     if (!mount) return;
-    if (!frame) {
+    if (!activeFrame()) {
       document.getElementById("dpb-prototype-loading").hidden = true;
       document.getElementById("dpb-artboard-inner").setAttribute("aria-busy", "false");
       return;
@@ -36,7 +38,9 @@
       "padding-top", "padding-right", "padding-bottom", "padding-left",
       "transform", "left", "top", "right", "bottom"];
     function post(message) {
-      frame.contentWindow.postMessage({ dpbVisualEdit: message }, "*");
+      var frameEl = activeFrame();
+      if (!frameEl || !frameEl.contentWindow) return;
+      frameEl.contentWindow.postMessage({ dpbVisualEdit: message }, "*");
     }
     function bridgeLabels() {
       // The visual_* subset of the shared locale store: the editor resolves
@@ -173,7 +177,9 @@
           return Object.assign({}, prev, { [sec]: !prev[sec] });
         });
       }
-      var binding = window.DPB_VISUAL_BINDING || { sourceHash: "", routeUrl: "" };
+      function visualBinding() {
+        return window.DPB_VISUAL_BINDING || { sourceHash: "", routeUrl: "" };
+      }
       // The flat view of the ledger: the edits this round has not published
       // away. Its length is the pending count, not entries.length - one resize
       // receipt is one entry carrying two edits. Derived in the render body so
@@ -236,9 +242,15 @@
       // an undo for an entry no longer in the list, a redo for one that is not
       // in the future stack, a change that moved no value - leaves the ledger
       // and the published batch exactly where they were.
-      function commitLedger(operation, edits, opSeq) {
+      function commitLedger(operation, edits, opSeq, opts) {
         var nextEntries = null, nextFuture = null;
-        if (operation && operation.action === "undo") {
+        if (operation && operation.action === "reset") {
+          // Scene activation sealed the current edit segment: the next segment
+          // starts from the values already applied to this frame, so the
+          // ledger restarts empty. It still goes through the one writer.
+          nextEntries = [];
+          nextFuture = [];
+        } else if (operation && operation.action === "undo") {
           var undoLists = ledger.undoEntry({ entries: entriesRef.current,
             future: futureRef.current }, operation.entry);
           if (undoLists) {
@@ -275,7 +287,7 @@
           futureRef.current = nextFuture;
           setFuture(nextFuture);
         }
-        publishBatch(ledger.flatten(nextEntries), protocol.status().stale);
+        publishBatch(ledger.flatten(nextEntries), protocol.status().stale, opts);
       }
       function disconnected() {
         // A round that already holds ledger work goes stale; one that does not
@@ -396,14 +408,15 @@
           }) });
         }
         function onMessage(event) {
-          if (event.source !== frame.contentWindow) return;
+          var frameEl = activeFrame();
+          if (!frameEl || event.source !== frameEl.contentWindow) return;
           // The wire shape stops at `parse`: every arm below reads an event, and
           // no `dpbVisualEdit*` field name reaches this file.
           var parsed = protocol.parse(event.data || {});
           if (!parsed) return;
           switch (parsed.type) {
           case "ready":
-            applyOutcome({ status: protocol.ready(parsed.response, binding.routeUrl || "about:srcdoc") });
+            applyOutcome({ status: protocol.ready(parsed.response, window.DPB_VISUAL_FRAME_ROUTE || visualBinding().routeUrl || "about:srcdoc") });
             break;
           case "selection":
             if (!protocol.hasAck()) break;
@@ -465,20 +478,21 @@
             break;
           }
         }
+        var frameEl = activeFrame();
         window.addEventListener("message", onMessage);
-        frame.addEventListener("load", load);
+        if (frameEl) frameEl.addEventListener("load", load);
         ping();
         var timer = setInterval(ping, 1000);
         return function () {
           clearInterval(timer);
           window.removeEventListener("message", onMessage);
-          frame.removeEventListener("load", load);
+          if (frameEl) frameEl.removeEventListener("load", load);
           clearAllDraftTimers();
           protocol.dispose();
           if (drainTimerRef.current) clearTimeout(drainTimerRef.current);
         };
       }, []);
-      function publishBatch(editsList, isStale) {
+      function publishBatch(editsList, isStale, opts) {
         var list = editsList !== undefined ? editsList : ledger.flatten(entriesRef.current);
         var sorted = (list || []).slice().sort(ledger.bySeq);
         var cleanEdits = sorted.map(function (e) {
@@ -486,8 +500,9 @@
             property: e.property, oldValue: e.oldValue, newValue: e.newValue,
             source: e.source };
         });
+        var currentBinding = visualBinding();
         var batch = { schemaVersion: DPBUI.visualContract.SCHEMA_VERSION, status: isStale ? DPBUI.visualContract.STATUS_STALE : DPBUI.visualContract.STATUS_PENDING,
-          sourceHash: binding.sourceHash, routeUrl: binding.routeUrl, edits: cleanEdits };
+          sourceHash: currentBinding.sourceHash, routeUrl: currentBinding.routeUrl, edits: cleanEdits };
         window.DPB_VISUAL_EDIT_BATCH = batch;
         var hidden = document.getElementById("dpb-visual-edits-json");
         if (hidden) hidden.value = JSON.stringify(batch);
@@ -496,6 +511,14 @@
         var tabEl = document.getElementById("dpb-tab-visual");
         if (tabEl) tabEl.classList.toggle("is-pending", cleanEdits.length > 0);
         protocol.setPublished(true);
+        // The scene shell owns the review revision and inspection credit. It
+        // learns here that the published batch moved; the event carries only a
+        // count, never scene authority.
+        window.dispatchEvent(new CustomEvent("dpbSceneVisualEdited", {
+          detail: { count: cleanEdits.length,
+            signature: ledger.signatureOf(cleanEdits),
+            sealed: !!(opts && opts.sealed) }
+        }));
         // The rail owns readiness; tell it the published batch changed so it can
         // re-evaluate the floor mirror (an effective edit alone can now satisfy it).
         document.dispatchEvent(new CustomEvent("dpbVisualEditsChanged"));
@@ -670,10 +693,29 @@
           if (drainRef.current) return drainRef.current();
           return Promise.resolve({ ok: true, batch: window.DPB_VISUAL_EDIT_BATCH });
         };
+        // Scene collections seal one activation's edit segment and then start
+        // the next one from the applied values. The reset travels through
+        // commitLedger so the ledger keeps one writer for its setters.
+        window.dpbSceneEditorSeal = function () {
+          commitLedger({ action: "reset" }, [], 0, { sealed: true });
+        };
+        window.dpbSceneEditorRequestId = function () {
+          return protocol.requestId();
+        };
+        window.dpbSceneEditorPending = function () {
+          return hasPendingRef.current ? hasPendingRef.current() : false;
+        };
+        window.dpbSceneEditorDirtyCount = function () {
+          return ledger.flatten(entriesRef.current).length;
+        };
         return function () {
           window.dpbHasPendingVisualEdits = null;
           window.dpbVisualEditorState = null;
           window.dpbDrainVisualEdits = null;
+          window.dpbSceneEditorSeal = null;
+          window.dpbSceneEditorRequestId = null;
+          window.dpbSceneEditorPending = null;
+          window.dpbSceneEditorDirtyCount = null;
         };
       }, []);
       function historyLabel(verb, list) {
@@ -688,7 +730,7 @@
       return h("section", { className: "dpb-react-editor", "aria-label": t("visual_title") },
         h("div", { className: "dpb-react-editor-head" }, h("strong", null, t("visual_title")),
           h("span", { className: "dpb-react-badge" + (webmcp ? " is-on" : "") }, webmcp ? "WebMCP" : t("visual_bridge"))),
-        h("div", { className: "dpb-react-route" }, binding.routeUrl || t("visual_artifact")),
+        h("div", { className: "dpb-react-route" }, visualBinding().routeUrl || t("visual_artifact")),
         h("div", { className: "dpb-react-selection" }, selected ? selected.selector : t("visual_select")),
         h("div", { className: "dpb-react-actions" },
           h("button", { type: "button", disabled: !ready || stale || busy || !entries.length, "aria-label": historyLabel(t("visual_undo"), entries), onClick: function () { replay("undo"); } }, t("visual_undo")),
@@ -696,7 +738,7 @@
           h("span", { className: "dpb-react-pending-count" }, t("visual_pending").replace("{n}", flat.length))),
         h("p", { className: "dpb-react-diagnostic", role: "status", "data-stale": stale }, stale ? t("visual_stale") : connecting ? "" : diagnostic ? t(diagnostic) : ""),
         !connecting && !ready && !stale && diagnostic === "visual_disconnected" && h("button", { type: "button", className: "dpb-react-retry",
-          onClick: function () { frame.dispatchEvent(new Event("load")); } }, t("visual_retry")),
+          onClick: function () { var frameEl = activeFrame(); if (frameEl) frameEl.dispatchEvent(new Event("load")); } }, t("visual_retry")),
         connecting && !stale && h("div", { className: "dpb-loading dpb-editor-loading", role: "status" },
           h("span", null, t("visual_loading")), h("div", { className: "dpb-skeleton", "aria-hidden": true })),
         (function () {
@@ -903,7 +945,7 @@
           if (!selected) {
             return h("div", { className: "dpb-react-empty" },
               h("p", null, t("visual_select")),
-              h("button", { type: "button", onClick: function () { try { frame.focus(); } catch (_) {} } }, t("visual_pick")));
+              h("button", { type: "button", onClick: function () { var frameEl = activeFrame(); if (frameEl) { try { frameEl.focus(); } catch (_) {} } } }, t("visual_pick")));
           }
           return h("div", { className: "dpb-react-fields" },
             renderSection("colors", t("sec_colors"), [
@@ -968,7 +1010,24 @@
             reviewGate ? t("visual_next_ready") : t("visual_next_waiting")),
           h("p", { className: "dpb-react-help" }, t("visual_help"))));
     }
-    window.ReactDOM.createRoot(mount).render(h(Editor));
+    function SceneEditorHost() {
+      var [epoch, setEpoch] = React.useState(0);
+      React.useEffect(function () {
+        function onContext() {
+          // A new scene activation replaced the frame and rebased the visual
+          // binding. Remounting one Editor instance gives it a fresh ledger,
+          // request store and frame listeners instead of carrying the previous
+          // scene's state into this one.
+          setEpoch(function (value) { return value + 1; });
+        }
+        window.addEventListener("dpbSceneEditorContext", onContext);
+        return function () {
+          window.removeEventListener("dpbSceneEditorContext", onContext);
+        };
+      }, []);
+      return h(Editor, { key: epoch });
+    }
+    window.ReactDOM.createRoot(mount).render(window.DPB_SCENE_SET ? h(SceneEditorHost) : h(Editor));
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });
   else boot();

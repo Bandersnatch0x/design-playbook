@@ -27,8 +27,18 @@ from typing import Any
 from urllib.parse import parse_qs
 
 from design_playbook.mcp.preview.control import _build_control
-from design_playbook.mcp.preview.i18n import lang, t
-from design_playbook.mcp.preview.integrity import prototype_html_digest
+from design_playbook.mcp.preview.i18n import (
+    CONFIRM_LABELS,
+    REVISE_LABELS,
+    SKIP_LABELS,
+    lang,
+    t,
+)
+from design_playbook.mcp.preview import scene_set
+from design_playbook.mcp.preview.integrity import (
+    evaluate_feedback_floor,
+    prototype_html_digest,
+)
 from design_playbook.mcp.preview.owned_browser import (  # noqa: F401
     BrowserInteraction,
     OwnedBrowserAdapter,
@@ -42,7 +52,11 @@ from design_playbook.mcp.preview.owned_browser import (  # noqa: F401
 from design_playbook.mcp.preview.pin_bridge import BRIDGE_SCRIPT
 from design_playbook.mcp.preview.control import _load_shared_core
 from design_playbook.mcp.preview.visual_batch import VisualBatchError, normalize_visual_batch
-from design_playbook.mcp.preview.live_route import observe_visual_source, validate_live_route_url
+from design_playbook.mcp.preview.live_route import (
+    observe_route,
+    observe_visual_source,
+    validate_live_route_url,
+)
 from design_playbook.mcp.listener import bind_without_dns, finish_gracefully
 from design_playbook.mcp.util import log as _log
 
@@ -310,6 +324,411 @@ def _parse_criteria_review(raw: str) -> list[dict[str, Any]]:
     return out[:80]
 
 
+def _scene_intent_from_choice(choice: str) -> str:
+    folded = (choice or "").casefold()
+    if choice == "__abort__":
+        return "abort"
+    if folded in {label.casefold() for label in SKIP_LABELS}:
+        return "skip"
+    if folded in {label.casefold() for label in REVISE_LABELS}:
+        return "revise"
+    if folded in {label.casefold() for label in CONFIRM_LABELS}:
+        return "confirm"
+    return "abort"
+
+
+def _scene_set_binding(context: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "setId": context["setId"],
+        "revision": context["revision"],
+        "setDigest": context["setDigest"],
+        "round": context["round"],
+    }
+
+
+def _scene_binding(context: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **_scene_set_binding(context),
+        "sceneId": context["scene"]["id"],
+        "sourceId": context["scene"]["sourceId"],
+        "sourceHash": context["sourceHash"],
+        "routeUrl": context.get("routeUrl", ""),
+        "activationId": context["activationId"],
+    }
+
+
+def _scene_submission_from_form(
+    form: dict[str, list[str]], context: dict[str, Any]
+) -> tuple[dict[str, Any], str]:
+    """Build and structurally validate the collection submission.
+
+    Structure and the confirm preconditions are checked here, before the
+    one-time token is consumed. A malformed or uncovered submission therefore
+    leaves the round retryable and never reaches the transaction or the source
+    observation path.
+
+    Two payload shapes are accepted: the T-173 shell sends ``scenes`` plus the
+    per-request receipt arrays (the server owns the binding, intent and global
+    feedback); the T-172 single-scene shape (``sceneId`` + ``inspection``)
+    stays valid for one document-only declared scene and is rebuilt from the
+    form. That compatibility shape never receives real bridge observations, so
+    every receipt it synthesizes is marked ``compat-`` and its inspection
+    actor defaults to ``compat``: it must stay distinguishable from a real
+    human activation record (F46/spec 133/177).
+    """
+    raw_review = (form.get("scene_set_review_json") or ["{}"])[0]
+    try:
+        review = json.loads(raw_review)
+    except json.JSONDecodeError:
+        return {}, "scene review payload is not valid JSON"
+    if not isinstance(review, dict):
+        return {}, "scene review payload must be an object"
+    choice = (form.get("choice") or ["__abort__"])[0]
+    intent = _scene_intent_from_choice(choice)
+    feedback = (form.get("feedback") or [""])[0]
+    declaration = context["declaration"]
+
+    if "scenes" in review:
+        return _multi_scene_submission(
+            review, intent, feedback, context
+        )
+
+    if review.get("sceneId") != context["scene"]["id"]:
+        return {}, "scene review payload names an unknown scene"
+    declaration_scene = next(
+        (
+            scene for scene in declaration["scenes"]
+            if scene["id"] == context["scene"]["id"]
+        ),
+        None,
+    )
+    if (
+        declaration_scene is None
+        or declaration_scene["activation"]["kind"] != "document"
+    ):
+        # P-11/S-10: this compatibility shape synthesizes receipts; it can
+        # never stand in for a bridge activation that must observe checks.
+        return {}, (
+            "the legacy single-scene payload only supports document scenes; "
+            "a bridge scene must send the scenes payload with real activation "
+            "receipts"
+        )
+    inspection = review.get("inspection")
+    if intent == "confirm" and not isinstance(inspection, dict):
+        return {}, "mark the scene as checked before confirming"
+    if intent == "confirm" and inspection.get("reviewRevision") != 1:
+        return {}, "inspection does not match the current review revision"
+    anchors_raw = (form.get("anchors_json") or ["[]"])[0]
+    try:
+        parsed_anchors = _parse_anchors(anchors_raw, int(context["round"]))
+    except AnchorParseError as exc:
+        return {}, str(exc)
+    scene_binding = _scene_binding(context)
+    anchor_records: list[dict[str, Any]] = []
+    for index, anchor in enumerate(parsed_anchors):
+        rect = anchor.get("rect") or {"x": 0, "y": 0, "width": 1, "height": 1}
+        anchor_records.append({
+            "anchorId": f"anchor-{index + 1}",
+            "binding": dict(scene_binding),
+            "stateReceiptId": f"compat-capture-{index + 1}",
+            "selector": anchor["selector"],
+            "comment": anchor["comment"],
+            "label": anchor.get("label", ""),
+            "tag": anchor.get("tag", ""),
+            "geometry": {
+                "rect": {
+                    "x": float(rect.get("x", 0)),
+                    "y": float(rect.get("y", 0)),
+                    "width": float(rect.get("width", 1)),
+                    "height": float(rect.get("height", 1)),
+                },
+                "coordinateSpace": "frame-viewport-css-px",
+                "viewport": {"width": 1024, "height": 768, "dpr": 1},
+                "scroll": {"x": 0, "y": 0},
+                "shellScale": 1,
+            },
+        })
+    review_revision = review.get("reviewRevision")
+    if not isinstance(review_revision, int) or isinstance(review_revision, bool):
+        review_revision = 1
+    state_receipts: list[dict[str, Any]] = []
+    for index in range(len(anchor_records)):
+        state_receipts.append({
+            "binding": dict(scene_binding),
+            "requestId": f"compat-capture-{index + 1}",
+            "stateEpoch": 1,
+            "purpose": "capture",
+            "status": "valid",
+            "observations": [],
+        })
+    state_receipts.append({
+        "binding": dict(scene_binding),
+        "requestId": "compat-inspect-1",
+        "stateEpoch": 1,
+        "purpose": "inspect",
+        "status": "valid",
+        "observations": [],
+    })
+    state_receipts.append({
+        "binding": dict(scene_binding),
+        "requestId": "compat-submit-1",
+        "stateEpoch": 1,
+        "purpose": "submit",
+        "status": "valid",
+        "observations": [],
+    })
+    built_inspection = None
+    if isinstance(inspection, dict):
+        built_inspection = {
+            "activationId": context["activationId"],
+            "stateReceiptId": "compat-inspect-1",
+            "reviewRevision": review_revision,
+            "actor": str(inspection.get("actor") or "compat"),
+            "inspectedAt": str(
+                inspection.get("inspectedAt") or "2026-12-06T00:00:00+08:00"
+            ),
+        }
+    submission: dict[str, Any] = {
+        "schemaVersion": 1,
+        "binding": _scene_set_binding(context),
+        "intent": intent,
+        "selectedDirectionId": None,
+        "globalFeedback": feedback,
+        "scenes": [{
+            "sceneId": context["scene"]["id"],
+            "lastBinding": dict(scene_binding),
+            "reviewRevision": review_revision,
+            "anchors": anchor_records,
+            "feedback": [],
+            "visualBatches": [],
+            "replayReceipts": [],
+            "inspection": built_inspection,
+        }],
+        "activationReceipts": [{
+            "binding": dict(scene_binding),
+            "requestId": "compat-activation-1",
+            "status": "active",
+            "stateEpoch": 1,
+            "observations": [],
+        }],
+        "stateReceipts": state_receipts,
+        "invalidations": [],
+        "leaveReceipts": [],
+        "pending": {"settledRequestIds": [], "unresolvedRequestIds": []},
+        "errors": [],
+    }
+    source_facts = []
+    if context.get("sourceHash"):
+        source_facts.append({
+            "sourceId": context["scene"]["sourceId"],
+            "sourceHash": context["sourceHash"],
+            "routeUrl": context.get("routeUrl", ""),
+        })
+    try:
+        normalized = scene_set.normalize_submission(
+            submission, declaration, _scene_set_binding(context),
+            source_facts or None,
+        )
+    except scene_set.SceneSetError as exc:
+        return {}, str(exc)
+    if intent == "confirm":
+        # The legacy single-scene shape runs the same confirm-precondition
+        # owner as the multi-scene payload, before the one-time token is
+        # consumed (F14). Otherwise an empty confirm would burn the token and
+        # only fail later in the transaction.
+        error = _confirm_preconditions(declaration, normalized, context)
+        if error:
+            return {}, error
+    return normalized, ""
+
+
+def _declared_source_path(context: dict[str, Any], location: str) -> Path:
+    """Resolve a recorded source location (frozen copies are preview-relative)."""
+    path = Path(location)
+    if path.is_absolute():
+        return path
+    base = context.get("previewDir")
+    if isinstance(base, str) and base:
+        return Path(base) / path
+    return path
+
+
+def _confirm_preconditions(
+    declaration: dict[str, Any], normalized: dict[str, Any],
+    context: dict[str, Any],
+) -> str:
+    """The confirm row of the intent table, before the token is consumed.
+
+    One owner for both payload shapes (S-12/F14): the floor and coverage
+    blockers run first, then every declared source is re-observed so a drift
+    cannot be discovered only after the one-time token was spent (P-12).
+    """
+    floor_inputs = scene_set.floor_inputs(declaration, normalized)
+    floor = evaluate_feedback_floor(
+        scene_set.floor_feedback_text(normalized, floor_inputs),
+        floor_inputs["anchors"],
+        has_visual_edits=floor_inputs["hasVisualEdits"],
+    )
+    blockers = scene_set.confirm_blockers(
+        declaration, normalized,
+        floor_pass=floor.passed, floor_failure=floor.reason,
+    )
+    if blockers:
+        return blockers[0]["message"]
+    payloads = context.get("sourcePayloads") or {}
+    declared_sources = {
+        item["id"]: item for item in declaration.get("sources", [])
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+    for source in context.get("sources") or []:
+        source_id = source.get("sourceId") or ""
+        # Re-read the same bytes the transaction's ``_current_validity``
+        # reads: the primary source's original path, or an extra source's
+        # declared path/html. Reading the frozen copy here reported "current"
+        # for an extra file that changed while the review was open, and the
+        # transaction then marked the round stale after the token was spent
+        # (F38). Inline html has no external bytes to drift.
+        raw: bytes | None = None
+        path: Path | None = None
+        if source_id == "primary":
+            location = source.get("location") or ""
+            if location:
+                path = _declared_source_path(context, location)
+        else:
+            declared = declared_sources.get(source_id) or {}
+            if isinstance(declared.get("path"), str):
+                path = Path(declared["path"])
+            elif isinstance(declared.get("html"), str):
+                raw = declared["html"].encode("utf-8")
+        if path is None and raw is None:
+            payload = payloads.get(source_id)
+            if payload is not None:
+                raw = payload
+        if source.get("kind") == "live-route":
+            route = source.get("routeUrl") or ""
+            if not route:
+                return "a declared live route has no URL; start a new round"
+            try:
+                if path is not None:
+                    observed = observe_visual_source(path, route)
+                elif raw is not None:
+                    observed = observe_route(route, prototype_html_digest(raw))
+                else:
+                    return (
+                        "a declared live route has no observed bytes; "
+                        "start a new round"
+                    )
+            except (VisualBatchError, OSError, ValueError):
+                return (
+                    "a declared source could not be observed before "
+                    "confirmation; start a new round"
+                )
+            if observed != source.get("sourceHash"):
+                return (
+                    "a declared source changed before confirmation; start a "
+                    "new round"
+                )
+            continue
+        if raw is None:
+            if path is None:
+                # An inline source with no external bytes cannot drift.
+                continue
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                return (
+                    "a declared source changed before confirmation; "
+                    "start a new round"
+                )
+        if prototype_html_digest(raw) != source.get("sourceHash"):
+            return (
+                "a declared source changed before confirmation; start a new round"
+            )
+    return ""
+
+
+def _multi_scene_submission(
+    review: dict[str, Any], intent: str, feedback: str,
+    context: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    """Validate the T-173 shell payload and enforce confirm preconditions."""
+    declaration = context["declaration"]
+    round_binding = _scene_set_binding(context)
+    payload = dict(review)
+    # Validate the client's own claims instead of overwriting them: a silent
+    # rewrite would accept an unknown version or a forged binding and only
+    # fail much later, after the round looked valid (F34/spec 244/252).
+    if "sceneId" in payload:
+        return {}, (
+            "scene review payload mixes the single-scene and collection shapes"
+        )
+    if payload.get("schemaVersion", scene_set.SUBMISSION_SCHEMA_VERSION) != (
+        scene_set.SUBMISSION_SCHEMA_VERSION
+    ):
+        return {}, "scene review payload declares an unsupported version"
+    if "binding" in payload and payload["binding"] != round_binding:
+        return {}, "scene review binding does not match this round"
+    if "intent" in payload and payload["intent"] != intent:
+        return {}, "scene review intent does not match the chosen disposition"
+    # The server owns these values; a payload that omits them is the documented
+    # shell shape (older collectors send only scenes + receipts). The form's
+    # feedback field is the single owner of the global text, and the shipped
+    # shell deliberately leaves the payload copy empty, so it is not compared.
+    payload["schemaVersion"] = scene_set.SUBMISSION_SCHEMA_VERSION
+    payload["binding"] = round_binding
+    payload["intent"] = intent
+    payload["globalFeedback"] = feedback
+    try:
+        normalized = scene_set.normalize_submission(
+            payload, declaration, _scene_set_binding(context),
+            context.get("sources") or None,
+        )
+    except scene_set.SceneSetError as exc:
+        return {}, str(exc)
+    if intent != "confirm":
+        return normalized, ""
+    error = _confirm_preconditions(declaration, normalized, context)
+    if error:
+        return {}, error
+    return normalized, ""
+
+
+def _timeout_scene_submission(context: dict[str, Any]) -> dict[str, Any]:
+    declaration = context["declaration"]
+    scenes = []
+    for scene in declaration["scenes"]:
+        scenes.append({
+            "sceneId": scene["id"],
+            "lastBinding": None,
+            "reviewRevision": 0,
+            "anchors": [],
+            "feedback": [],
+            "visualBatches": [],
+            "replayReceipts": [],
+            "inspection": None,
+        })
+    return {
+        "schemaVersion": 1,
+        "binding": _scene_set_binding(context),
+        "intent": "abort",
+        "selectedDirectionId": None,
+        "globalFeedback": "",
+        "scenes": scenes,
+        "activationReceipts": [],
+        "stateReceipts": [],
+        "invalidations": [],
+        "leaveReceipts": [],
+        "pending": {"settledRequestIds": [], "unresolvedRequestIds": []},
+        "errors": [{
+            "code": "timeout",
+            "sceneId": context["scene"]["id"],
+            "requestId": "activation-1",
+            "reason": "timeout waiting for user",
+            "retryable": True,
+        }],
+    }
+
+
 def _done_page_html() -> bytes:
     # Owned Chromium is killed by the server after submit; JS is best-effort only.
     # Use unique %markers + str.replace (not .format) so the CSS/JS braces don't
@@ -378,7 +797,7 @@ def _inject_token_fields(control_html: str, token: str, round_n: int) -> str:
 
 def _build_parent_page(
     prototype_html: str, control_html: str, *, live_route_url: str = "",
-    visual_binding: dict[str, str] | None = None,
+    visual_binding: dict[str, str] | None = None, frame_src: str = "",
 ) -> str:
     """Build the trusted parent document (G5 trust boundary).
 
@@ -413,10 +832,11 @@ def _build_parent_page(
     # The bridge reads DPBUI.pure, and the iframe is a unique opaque origin
     # that cannot see the parent page's copy, so the shared core ships into
     # the frame document ahead of the bridge — same bytes, second inline.
-    frame_source = ('src="' + html.escape(live_route_url, quote=True) if live_route_url else
-                    'srcdoc="' + html.escape(
-                        prototype_html + "<script>" + _load_shared_core() + "</script>"
-                        + BRIDGE_SCRIPT, quote=True))
+    frame_source = ('src="' + html.escape(frame_src, quote=True) if frame_src else
+                    ('src="' + html.escape(live_route_url, quote=True) if live_route_url else
+                     'srcdoc="' + html.escape(
+                         prototype_html + "<script>" + _load_shared_core() + "</script>"
+                         + BRIDGE_SCRIPT, quote=True)))
     visual_binding = visual_binding or {
         "sourceHash": prototype_html_digest(prototype_html.encode("utf-8")),
         "routeUrl": live_route_url,
@@ -504,6 +924,49 @@ def _bind_preview_server(handler: type) -> HTTPServer:
         raise RuntimeError("no browser-safe ephemeral port for the preview server")
 
 
+def _collection_sources(
+    context: dict[str, Any],
+) -> tuple[dict[str, bytes], str]:
+    """Prepare the declared local sources for serving inside the sandbox.
+
+    Only sources the caller declared (and the transaction already observed)
+    are addressable. Each served document is the observed bytes plus the pin
+    bridge, so a document/bridge activation always has the protocol present.
+    Live-route sources are not proxied: the frame points at the explicit
+    loopback route and the host must embed the same bridge.
+    """
+    declaration = context["declaration"]
+    payloads = context.get("sourcePayloads") or {}
+    sources = {
+        item["sourceId"]: item for item in context.get("sources", [])
+    }
+    served: dict[str, bytes] = {}
+    for source_id, source in sources.items():
+        if source.get("kind") == "live-route":
+            continue
+        raw = payloads.get(source_id)
+        if raw is None:
+            raise RuntimeError(
+                f"declared source {source_id} has no observed bytes"
+            )
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise RuntimeError(
+                f"declared source {source_id} is not UTF-8 HTML"
+            ) from exc
+        bridged = (
+            text + "<script>" + _load_shared_core() + "</script>" + BRIDGE_SCRIPT
+        )
+        served[source_id] = bridged.encode("utf-8")
+    initial_scene = next(
+        scene for scene in declaration["scenes"]
+        if scene["id"] == declaration["initialSceneId"]
+    )
+    initial_source = sources[initial_scene["sourceId"]]
+    return served, initial_source["frameUrl"]
+
+
 def collect_review(
     prototype: Path,
     summary: str,
@@ -514,6 +977,7 @@ def collect_review(
     criteria: list[dict[str, str]] | None = None,
     criteria_reason: str = "",
     live_route_url: str = "",
+    scene_set_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Serve prototype + control form; block until user submits or aborts.
 
@@ -556,6 +1020,7 @@ def collect_review(
         options,
         criteria=criteria,
         criteria_reason=criteria_reason,
+        scene_set=scene_set_context,
     )
     # G5 trust boundary: one-time token + first-decision-wins session. The
     # token renders as a hidden field in the PARENT control form (trusted);
@@ -564,8 +1029,13 @@ def collect_review(
     token = _generate_decision_token()
     control = _inject_token_fields(control, token, round_n)
     visual_hash = observe_visual_source(prototype, live_route_url) if live_route_url else prototype_html_hash
+    collection_sources: dict[str, bytes] | None = None
+    frame_src = ""
+    if scene_set_context is not None and scene_set_context.get("sources"):
+        collection_sources, frame_src = _collection_sources(scene_set_context)
     page = _build_parent_page(prototype_html, control, live_route_url=live_route_url,
-                              visual_binding={"sourceHash": visual_hash, "routeUrl": live_route_url})
+                              visual_binding={"sourceHash": visual_hash, "routeUrl": live_route_url},
+                              frame_src=frame_src)
     session = _DecisionSession(round_n, token)
 
     class Handler(BaseHTTPRequestHandler):
@@ -580,6 +1050,32 @@ def collect_review(
             # Stage 6 only (ADR-0034): the review page. Delivery routes
             # (/static-handoff, /export-zip, /disclosure-review.json) are gone
             # with the Stage 9 handoff - served nowhere near this server.
+            if collection_sources is not None and self.path.startswith(
+                "/source/"
+            ):
+                source_id = self.path[len("/source/"):]
+                data = collection_sources.get(source_id)
+                if data is None:
+                    self.send_error(404)
+                    return
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                # A source document is untrusted prototype HTML served on the
+                # same origin as the control page, where the one-time token
+                # lives. CSP sandbox keeps it renderable inside the framed
+                # review, while a top-level navigation is forced into an
+                # opaque origin that cannot read the token (F43/R09).
+                self.send_header(
+                    "Content-Security-Policy", "sandbox allow-scripts"
+                )
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if self.path not in ("/", "/index.html"):
                 self.send_error(404)
                 return
@@ -620,6 +1116,71 @@ def collect_review(
             # unauthenticated POST must not reach it (a forged cross-origin fetch
             # could otherwise make every preview pay for a route round trip).
             proven = session.proven(posted_round, posted_token)
+            if scene_set_context is not None:
+                if not proven:
+                    # A wrong/missing/reused token must not make the server
+                    # read declared local sources or observe a live route
+                    # (P-12). Record the token rejection and stop here.
+                    session.validate(posted_round, posted_token)
+                    submission, scene_error = {}, ""
+                    validated = False
+                else:
+                    submission, scene_error = _scene_submission_from_form(
+                        form, scene_set_context
+                    )
+                    validated = False if scene_error else session.validate(
+                        posted_round, posted_token
+                    )
+                if scene_error:
+                    if not session.locked:
+                        result = {
+                            "scene_set_submission": None,
+                            "prototype_html_hash": prototype_html_hash,
+                            "rejected": True,
+                            "rejection": scene_error,
+                            "aborted": True,
+                            "timeout": False,
+                        }
+                    reply = (
+                        '<!doctype html><meta charset="utf-8"><h1>'
+                        + t("visual_stale")
+                        + '</h1><p role="alert">'
+                        + html.escape(scene_error)
+                        + "</p>"
+                    ).encode("utf-8")
+                elif not validated:
+                    if not session.locked:
+                        result = {
+                            "scene_set_submission": None,
+                            "prototype_html_hash": prototype_html_hash,
+                            "rejected": True,
+                            "rejection": session.last_rejection,
+                            "aborted": True,
+                            "timeout": False,
+                        }
+                    reply = _done_page_html()
+                else:
+                    result = {
+                        "scene_set_submission": submission,
+                        "prototype_html_hash": prototype_html_hash,
+                        "timeout": False,
+                        "choice": choice,
+                        "feedback": feedback,
+                        "anchors": anchors,
+                        "aborted": submission["intent"] == "abort",
+                    }
+                    reply = _done_page_html()
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(reply)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(reply)
+                self.wfile.flush()
+                if validated:
+                    done.set()
+                return
             visual_edits: dict[str, Any] = normalize_visual_batch(
                 {}, source_hash=prototype_html_hash
             )
@@ -736,17 +1297,27 @@ def collect_review(
     handle = adapter.open(url)
     try:
         if not done.wait(timeout=1800):
-            result = with_prototype_hash(
-                {
-                    "choice": "",
-                    "feedback": "timeout waiting for user",
-                    # T-086: mark the timeout so the transaction never
-                    # evaluates this system text against the ADR-0008 floor.
+            if scene_set_context is not None:
+                result = {
+                    "scene_set_submission": _timeout_scene_submission(
+                        scene_set_context
+                    ),
+                    "prototype_html_hash": prototype_html_hash,
                     "timeout": True,
                     "aborted": True,
-                    "anchors": [],
                 }
-            )
+            else:
+                result = with_prototype_hash(
+                    {
+                        "choice": "",
+                        "feedback": "timeout waiting for user",
+                        # T-086: mark the timeout so the transaction never
+                        # evaluates this system text against the ADR-0008 floor.
+                        "timeout": True,
+                        "aborted": True,
+                        "anchors": [],
+                    }
+                )
     finally:
         # Close the owned Chromium first so keep-alive sockets cannot block
         # HTTPServer.shutdown; the response is already flushed before

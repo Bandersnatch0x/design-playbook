@@ -29,9 +29,12 @@ if str(_PKG_ROOT) not in sys.path:
 from design_playbook.mcp._transport import ToolError, serve_stdio  # noqa: E402
 
 from design_playbook.mcp.preview import review_session  # noqa: E402
+from design_playbook.mcp.preview import scene_set as scene_set_contract  # noqa: E402
 from design_playbook.mcp.preview.live_route import validate_live_route_url  # noqa: E402
 from design_playbook.mcp.preview.i18n import (  # noqa: E402
     CONFIRM_LABELS,
+    REVISE_LABELS,
+    SKIP_LABELS,
     ZH,
     _STRINGS,
     default_options,
@@ -117,6 +120,7 @@ def _output_schema() -> dict[str, Any]:
             "visual_edits": {"type": "object"},
             "visual_edits_error": {"type": "string"},
             "visual_handoff": {"type": "object"},
+            "scene_set_result": scene_set_contract.result_schema(),
         },
         "required": [
             "confirmed",
@@ -180,6 +184,16 @@ def _tool_schema() -> dict[str, Any]:
                         f"'{_STRINGS[ZH]['confirm']}') — a list without one "
                         "renders but can never register a confirmation, so it "
                         "is rejected at call time."
+                    ),
+                },
+                "scene_set": {
+                    **scene_set_contract.input_schema(),
+                    "description": (
+                        "Optional scene-set declaration: directions, declared "
+                        "sources (path/html plus optional loopback liveRouteUrl), "
+                        "and explicit scenes with document or bridge activation. "
+                        "When present, path or html must be present exactly once "
+                        "and the response adds scene_set_result."
                     ),
                 },
             },
@@ -246,8 +260,40 @@ def _validate_preview_args(args: dict[str, Any]) -> tuple[str | None, str | None
     return path_arg, html, summary, round_n, report_ref, options
 
 
+def _validate_scene_set_args(args: dict[str, Any]) -> dict[str, Any] | None:
+    """Pre-window validation of the optional collection declaration.
+
+    Invalid collection inputs use the original MCP error form: no window opens
+    and no decision is written. ``_validate_preview_args`` keeps its historic
+    six-value return shape; collection-specific checks live here.
+    """
+    raw = args.get("scene_set")
+    if raw is None:
+        return None
+    path_arg = args.get("path")
+    html = args.get("html")
+    has_path = path_arg is not None and path_arg != ""
+    has_html = html is not None and html != ""
+    if has_path == has_html:
+        raise ValueError("scene_set calls require exactly one of path or html")
+    declaration = scene_set_contract.normalize_scene_set(raw)
+    options = args.get("options") or default_options()
+    allowed = {
+        label.casefold()
+        for label in (*CONFIRM_LABELS, *REVISE_LABELS, *SKIP_LABELS)
+    }
+    invalid = [option for option in options if option.casefold() not in allowed]
+    if invalid:
+        raise ValueError(
+            "scene_set options only accept known final-disposition labels; "
+            f"rejected: {', '.join(invalid)}"
+        )
+    return declaration
+
+
 def handle_preview_prototype(args: dict[str, Any]) -> dict[str, Any]:
     path_arg, html, summary, round_n, report_ref, options = _validate_preview_args(args)
+    scene_set_input = _validate_scene_set_args(args)
 
     try:
         return run_preview_transaction(
@@ -259,8 +305,9 @@ def handle_preview_prototype(args: dict[str, Any]) -> dict[str, Any]:
             options=options,
             collect=review_session.collect_review,
             live_route_url=args.get("live_route_url", ""),
+            scene_set=scene_set_input,
         )
-    except PreviewTransactionError as exc:
+    except (PreviewTransactionError, scene_set_contract.SceneSetError) as exc:
         raise ToolError(str(exc), exc.details) from exc
 
 

@@ -37,6 +37,15 @@
     prev._t = now;
     return true;
   }
+  // A content fingerprint of the published batch. A coalesced edit keeps the
+  // entry count while changing a value, so the count alone cannot tell the
+  // scene shell that its inspection credit is stale (F41).
+  function signatureOf(edits) {
+    return (edits || []).map(function (e) {
+      return [e.kind, e.viewport, e.locator, e.property, e.oldValue,
+        e.newValue, e.source].join("\u0001");
+    }).join("\u0002");
+  }
   function getEntryId(item) {
     if (!item) return null;
     if (item._entryId !== undefined) return item._entryId;
@@ -444,6 +453,7 @@
     ledger: {
       MERGE_WINDOW_MS: MERGE_WINDOW_MS,
       mergeEdit: mergeEdit,
+      signatureOf: signatureOf,
       getEntryId: getEntryId,
       seqOf: seqOf,
       bySeq: bySeq,

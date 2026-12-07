@@ -396,10 +396,14 @@ class VisualEditNegativeTests(unittest.TestCase):
         that one shape into the one hidden field the transaction reads.
         """
         preview = _PKG_ROOT / "mcp" / "preview"
+        # scene_set.py wraps normalized visual-batch records in its collection
+        # handoff; it is a consumer, not a second batch schema. The batch
+        # authority remains visual_batch.py.
         owners = [
             path.name
             for path in sorted(preview.glob("*.py"))
-            if "SCHEMA_VERSION = 1" in path.read_text(encoding="utf-8")
+            if path.name != "scene_set.py"
+            and "SCHEMA_VERSION = 1" in path.read_text(encoding="utf-8")
             and "batchHash" in path.read_text(encoding="utf-8")
         ]
         self.assertEqual(owners, ["visual_batch.py"])
@@ -416,9 +420,16 @@ class VisualEditNegativeTests(unittest.TestCase):
                     owners.append(name)
             return sorted(owners)
         sources = {path.name: path.read_text(encoding="utf-8") for path in preview.glob("*.py")}
-        self.assertEqual(schema_owners(sources), ["visual_batch.py"])
+        self.assertEqual(
+            [name for name in schema_owners(sources) if name != "scene_set.py"],
+            ["visual_batch.py"],
+        )
         rogue = "batch = {'schemaVersion':1,'sourceHash':'x','routeUrl':'','edits':[],'batchHash':'x','status':'pending'}"
-        self.assertEqual(schema_owners(dict(sources, shadow=rogue)), ["shadow", "visual_batch.py"])
+        self.assertEqual(
+            [name for name in schema_owners(dict(sources, shadow=rogue))
+             if name != "scene_set.py"],
+            ["shadow", "visual_batch.py"],
+        )
 
         control_js = (preview / "control.react.js").read_text(encoding="utf-8")
         self.assertEqual(control_js.count("dpb-visual-edits-json"), 1)
@@ -505,7 +516,10 @@ class VisualEditorRegressionTests(unittest.TestCase):
             </script>""")
         if lifecycle:
             # Capture the real React root; do not simulate effect cleanup or rendering.
-            boot = "window.ReactDOM.createRoot(mount).render(h(Editor));"
+            boot = (
+                "window.ReactDOM.createRoot(mount).render("
+                "window.DPB_SCENE_SET ? h(SceneEditorHost) : h(Editor));"
+            )
             self.assertEqual(html.count(boot), 1)
             html = html.replace(boot, """
             window.testEditorRoot = window.ReactDOM.createRoot(mount);
@@ -513,7 +527,7 @@ class VisualEditorRegressionTests(unittest.TestCase):
               React.useLayoutEffect(function () { window.testEditorRevision = props.revision; }, [props.revision]);
               return h(Editor);
             }, {revision: 0});
-            window.testEditorRoot.render(window.testEditorElement);
+            window.testEditorRoot.render(window.DPB_SCENE_SET ? h(SceneEditorHost) : window.testEditorElement);
             """)
         if loopback:
             directory = tempfile.TemporaryDirectory()
