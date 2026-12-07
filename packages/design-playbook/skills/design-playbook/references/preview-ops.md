@@ -4,6 +4,9 @@ Load only when `preview_prototype` is available (see [`load-map.md`](load-map.md
 
 1. Generate disposable prototype HTML under `.scratch/<run>/preview/round-{n}.html`.
 2. Before opening the preview, narrate the annotation flow to the user: open Annotate then Pick to annotate, then click page elements to add anchors. Write a note per anchor (or overall feedback); Ctrl or Cmd+Enter submits, Ctrl or Cmd+Z undoes (Shift redoes).
+
+   When one note points at two non-adjacent places ("change this to that", "move it next to the one above"), create one anchor per element and name the target through its anchor or the element's own label. Do not leave the target to a single connector or a pure positional phrase. Inferring which element a note means is the least reliable step in annotation-driven review, so an anchor that requires that inference is not yet a usable note.
+
 3. Call `preview_prototype` with path or html, summary, round, report_ref, options.
 4. Require feedback floor (ADR-0008): non-empty feedback or anchors with selector+comment.
 5. Confirm record must have `confirmed=true` and `floor_pass=true` before Fill.
