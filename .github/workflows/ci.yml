@@ -76,6 +76,17 @@ jobs:
           python3 tests/test_promotion_governance.py
           python3 tests/test_run_metadata.py
           python3 tests/test_ui_shared_parity.py
+          python3 tests/test_agent_run_state_rules.py
+          python3 tests/test_ci_test_inventory.py
+          python3 tests/test_design_baseline_acceptance.py
+          python3 tests/test_design_baseline_findings.py
+          python3 tests/test_detector_registry.py
+          python3 tests/test_edit_hook.py
+          python3 tests/test_registry_schema.py
+          python3 tests/test_registry_split.py
+          python3 tests/test_ui_glossary.py
+          python3 tests/test_user_strings.py
+          python3 tests/test_workbench_claim.py
       - name: Queue monitor dialog state tests
         run: node packages/design-playbook/showcase/test_queue_monitor_state.js
 
@@ -105,6 +116,13 @@ jobs:
 
       - name: Install pytest (for stdio gates)
         run: python3 -m pip install pytest
+
+      - name: Surface shape gate (pytest module)
+        # tests/test_surface_shape.py defines pytest-style tests and has no
+        # `if __name__` entry, so a script-style invocation would run zero
+        # cases. It stays in the per-file inventory through this step, which
+        # runs only after pytest is installed.
+        run: python3 -m pytest tests/test_surface_shape.py -q
 
       - name: Documentation portability and Git boundary tests
         run: python3 -m pytest tests/test_doc_links.py -q

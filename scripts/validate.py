@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -37,6 +38,8 @@ import rules_registry  # noqa: E402
 import self_audit  # noqa: E402
 
 failures: list[str] = []
+# filename -> CI step that covers it; an empty value is never a valid reason.
+TEST_INVENTORY_EXEMPT: dict[str, str] = {}
 
 
 def check(cond: bool, msg: str) -> None:
@@ -1608,6 +1611,246 @@ def validate_skill_contracts() -> None:
     check_skill_prose(verdict, "ui-evaluator pass requires all evidence rows", anchor="### 4. Verdict")
 
 
+def _join_continuations(ci_lines: list[str]) -> list[tuple[int, str]]:
+    r"""Join shell ``\`` line continuations into one logical line per command.
+
+    A trailing backslash keeps the next physical line in the same command, so
+    selection flags written on a wrapped line still reach token parsing. Each
+    pair carries the first physical line number for messages.
+    """
+    joined: list[tuple[int, str]] = []
+    start = 0
+    pending: str | None = None
+    for lineno, line in enumerate(ci_lines, start=1):
+        text = line.rstrip()
+        if pending is None:
+            start = lineno
+            pending = ""
+        else:
+            pending += " "
+        if text.endswith("\\"):
+            pending += text[:-1]
+        else:
+            pending += text
+            joined.append((start, pending))
+            pending = None
+    if pending is not None:
+        joined.append((start, pending))
+    return joined
+
+
+def _ci_command_tokens(raw_line: str) -> list[str]:
+    """Split one workflow line into shell tokens, or [] when it is not a command.
+
+    Only a line whose first effective token is an interpreter can register
+    coverage or a script invocation, so YAML layout is reduced first: comment
+    lines, the ``- `` list marker, and an inline ``run:`` key. Both spellings
+    are read — one-line (``run: python3 ...``) and block (``run: |`` with
+    indented command lines).
+    """
+    line = raw_line.strip()
+    if not line or line.startswith("#"):
+        return []
+    line = re.split(r"\s#", line, maxsplit=1)[0].strip()
+    if not line:
+        return []
+    if line.startswith("- "):
+        line = line[2:].strip()
+    if line.startswith("run:"):
+        line = line[len("run:"):].strip()
+        if line in ("", "|", "|-", "|+", ">", ">-", ">+"):
+            return []
+    try:
+        return shlex.split(line, comments=False)
+    except ValueError:
+        return line.split()
+
+
+_ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_INTERPRETERS = ("python", "python3", "pytest")
+
+
+def _first_command_token(tokens: list[str]) -> int | None:
+    """Index of the first token that is not a leading ``NAME=value`` assignment."""
+    for index, token in enumerate(tokens):
+        if not _ENV_ASSIGNMENT.match(token):
+            return index
+    return None
+
+
+def _normalize_test_path(token: str) -> str:
+    """Strip ``./`` so both spellings of tests/<name>.py compare equal."""
+    return token[2:] if token.startswith("./") else token
+
+
+_SELECTION_FLAGS = (
+    "-k", "--ignore", "--deselect", "--collect-only", "--co", "--setup-plan",
+)
+
+
+def _line_disables_collection(tokens: list[str]) -> bool:
+    """A line that narrows, excludes, or only lists collection cannot vouch for a file."""
+    if any(
+        token in _SELECTION_FLAGS
+        or token.startswith("--ignore=")
+        or token.startswith("--deselect=")
+        or (token.startswith("-k") and not token.startswith("--"))
+        for token in tokens
+    ):
+        return True
+    if "pytest" not in tokens:
+        return False
+    # `python3 -m pytest` puts the module flag before pytest and is legitimate;
+    # a marker filter after pytest can deselect the only test in a file.
+    return any(
+        token.startswith("-m") and not token.startswith("--")
+        for token in tokens[tokens.index("pytest") + 1:]
+    )
+
+
+def _line_covers(tokens: list[str], filename: str) -> bool:
+    """Whether one workflow command line runs top-level ``tests/<filename>``."""
+    if _line_disables_collection(tokens):
+        return False
+    first = _first_command_token(tokens)
+    if first is None or tokens[first] not in _INTERPRETERS:
+        return False
+    target = f"tests/{filename}"
+    return any(_normalize_test_path(token) == target for token in tokens)
+
+
+def _script_style_test(tokens: list[str]) -> str | None:
+    """The top-level test filename when this line runs it directly as a script."""
+    if _line_disables_collection(tokens):
+        return None
+    first = _first_command_token(tokens)
+    if first is None or tokens[first] not in ("python", "python3"):
+        return None
+    if first + 1 >= len(tokens):
+        return None
+    path = _normalize_test_path(tokens[first + 1])
+    if not path.startswith("tests/"):
+        return None
+    name = path[len("tests/"):]
+    if "/" in name or not name.endswith(".py"):
+        return None
+    return name
+
+
+def _step_block(ci_lines: list[str], step: str) -> list[str] | None:
+    """The lines of the step named ``step``, up to the next sibling ``- `` item."""
+    needle = f"- name: {step}"
+    for index, line in enumerate(ci_lines):
+        if line.strip() != needle:
+            continue
+        indent = len(line) - len(line.lstrip())
+        block = [line]
+        for following in ci_lines[index + 1:]:
+            if (
+                following.strip().startswith("- ")
+                and len(following) - len(following.lstrip()) == indent
+            ):
+                break
+            block.append(following)
+        return block
+    return None
+
+
+def _step_covers_tests_dir(block: list[str]) -> bool:
+    """Whether the step runs pytest over the tests directory as a whole."""
+    saw_pytest = False
+    saw_tests_dir = False
+    for _, line in _join_continuations(block):
+        tokens = _ci_command_tokens(line)
+        if not tokens or _line_disables_collection(tokens):
+            continue
+        first = _first_command_token(tokens)
+        if first is None or tokens[first] not in _INTERPRETERS:
+            continue
+        saw_pytest = saw_pytest or "pytest" in tokens
+        saw_tests_dir = saw_tests_dir or any(
+            _normalize_test_path(token).rstrip("/") == "tests" for token in tokens
+        )
+    return saw_pytest and saw_tests_dir
+
+
+def validate_test_inventory() -> None:
+    r"""Every top-level tests/test_*.py file must be registered in ci.yml.
+
+    Support scope: ci.yml is read as shell command tokens, with ``\``
+    continuations joined. Step-level ``if:`` conditions and ``env:`` injection
+    are not parsed; those spellings are unsupported, so the gate stays
+    conservative and would rather report a false failure than pass them.
+    """
+    print("== CI test inventory (every top-level test file is registered) ==")
+    workflow = ROOT / ".github" / "workflows" / "ci.yml"
+    if not workflow.is_file():
+        # ponytail: 既有无 Git、无 workflow 的局部复制夹具不承担 CI 清单校验。
+        if _checks.git_tracked_python_files(ROOT) is None:
+            print("  info  CI test inventory check skipped (no git inventory or ci.yml)")
+            return
+        check(False, "CI test inventory: .github/workflows/ci.yml is missing; restore it")
+        return
+
+    ci_lines = workflow.read_text(encoding="utf-8").splitlines()
+    command_lines: list[tuple[int, list[str]]] = []
+    for lineno, line in _join_continuations(ci_lines):
+        tokens = _ci_command_tokens(line)
+        if tokens:
+            command_lines.append((lineno, tokens))
+
+    for filename, step in sorted(TEST_INVENTORY_EXEMPT.items()):
+        block = _step_block(ci_lines, step) if step.strip() else None
+        check(
+            block is not None and _step_covers_tests_dir(block),
+            f"TEST_INVENTORY_EXEMPT[{filename!r}] names an existing CI step "
+            f"that runs pytest over the tests directory (current value: {step!r})",
+        )
+
+    test_files = sorted((ROOT / "tests").glob("test_*.py"))
+    if not test_files:
+        if _checks.git_tracked_python_files(ROOT) is None:
+            # Nothing to check against and nothing to cover: a true skip.
+            print(
+                "  info  CI test inventory check skipped "
+                "(empty tests/ and no git inventory)"
+            )
+            return
+        # A missing or empty tests/ must not read as "nothing to cover": with a
+        # real git inventory the gate would otherwise pass vacuously.
+        check(
+            False,
+            "CI test inventory: tests/ contains test_*.py files "
+            "(an empty tests/ would pass the gate vacuously)",
+        )
+    for test_file in test_files:
+        covered = any(
+            _line_covers(tokens, test_file.name) for _, tokens in command_lines
+        )
+        check(
+            covered or test_file.name in TEST_INVENTORY_EXEMPT,
+            f"{test_file.name} is covered by ci.yml or TEST_INVENTORY_EXEMPT; "
+            f"to fix an uncovered file, add `python3 tests/{test_file.name}` or "
+            f"`python3 -m pytest tests/{test_file.name} -q` to a CI step, "
+            "or name the covering step in the exemption",
+        )
+
+    for lineno, tokens in command_lines:
+        name = _script_style_test(tokens)
+        if name is None:
+            continue
+        target = ROOT / "tests" / name
+        has_entry = target.is_file() and "if __name__" in target.read_text(
+            encoding="utf-8", errors="replace",
+        )
+        check(
+            has_entry,
+            f"ci.yml:{lineno} runs tests/{name} as a script, so the file needs "
+            f"an `if __name__` entry (a pytest-style module would run zero cases; "
+            f"use `python3 -m pytest tests/{name} -q` instead)",
+        )
+
+
 def validate_test_executability() -> None:
     print("== Test executability (no tracked test file is unreachable) ==")
     # A tracked test file runs one of two ways: pytest collects it (needs a test_*
@@ -1726,6 +1969,7 @@ CHECKS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("validate_motion_limits", (), ()),
     ("validate_important_limits", (), ()),
     ("validate_skill_contracts", (), ()),
+    ("validate_test_inventory", (), ()),
     ("validate_test_executability", (), ()),
     ("validate_ruff", (), ()),
     ("validate_run_aggregate", (), ()),
