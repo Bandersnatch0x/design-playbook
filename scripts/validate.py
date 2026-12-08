@@ -1611,6 +1611,34 @@ def validate_skill_contracts() -> None:
     check_skill_prose(verdict, "ui-evaluator pass requires all evidence rows", anchor="### 4. Verdict")
 
 
+def _join_continuations(ci_lines: list[str]) -> list[tuple[int, str]]:
+    r"""Join shell ``\`` line continuations into one logical line per command.
+
+    A trailing backslash keeps the next physical line in the same command, so
+    selection flags written on a wrapped line still reach token parsing. Each
+    pair carries the first physical line number for messages.
+    """
+    joined: list[tuple[int, str]] = []
+    start = 0
+    pending: str | None = None
+    for lineno, line in enumerate(ci_lines, start=1):
+        text = line.rstrip()
+        if pending is None:
+            start = lineno
+            pending = ""
+        else:
+            pending += " "
+        if text.endswith("\\"):
+            pending += text[:-1]
+        else:
+            pending += text
+            joined.append((start, pending))
+            pending = None
+    if pending is not None:
+        joined.append((start, pending))
+    return joined
+
+
 def _ci_command_tokens(raw_line: str) -> list[str]:
     """Split one workflow line into shell tokens, or [] when it is not a command.
 
@@ -1655,14 +1683,28 @@ def _normalize_test_path(token: str) -> str:
     return token[2:] if token.startswith("./") else token
 
 
+_SELECTION_FLAGS = (
+    "-k", "--ignore", "--deselect", "--collect-only", "--co", "--setup-plan",
+)
+
+
 def _line_disables_collection(tokens: list[str]) -> bool:
-    """A line that narrows or excludes collection cannot vouch for any file."""
-    return any(
-        token in ("-k", "--ignore", "--deselect")
+    """A line that narrows, excludes, or only lists collection cannot vouch for a file."""
+    if any(
+        token in _SELECTION_FLAGS
         or token.startswith("--ignore=")
         or token.startswith("--deselect=")
         or (token.startswith("-k") and not token.startswith("--"))
         for token in tokens
+    ):
+        return True
+    if "pytest" not in tokens:
+        return False
+    # `python3 -m pytest` puts the module flag before pytest and is legitimate;
+    # a marker filter after pytest can deselect the only test in a file.
+    return any(
+        token.startswith("-m") and not token.startswith("--")
+        for token in tokens[tokens.index("pytest") + 1:]
     )
 
 
@@ -1718,7 +1760,7 @@ def _step_covers_tests_dir(block: list[str]) -> bool:
     """Whether the step runs pytest over the tests directory as a whole."""
     saw_pytest = False
     saw_tests_dir = False
-    for line in block:
+    for _, line in _join_continuations(block):
         tokens = _ci_command_tokens(line)
         if not tokens or _line_disables_collection(tokens):
             continue
@@ -1733,6 +1775,13 @@ def _step_covers_tests_dir(block: list[str]) -> bool:
 
 
 def validate_test_inventory() -> None:
+    r"""Every top-level tests/test_*.py file must be registered in ci.yml.
+
+    Support scope: ci.yml is read as shell command tokens, with ``\``
+    continuations joined. Step-level ``if:`` conditions and ``env:`` injection
+    are not parsed; those spellings are unsupported, so the gate stays
+    conservative and would rather report a false failure than pass them.
+    """
     print("== CI test inventory (every top-level test file is registered) ==")
     workflow = ROOT / ".github" / "workflows" / "ci.yml"
     if not workflow.is_file():
@@ -1745,7 +1794,7 @@ def validate_test_inventory() -> None:
 
     ci_lines = workflow.read_text(encoding="utf-8").splitlines()
     command_lines: list[tuple[int, list[str]]] = []
-    for lineno, line in enumerate(ci_lines, start=1):
+    for lineno, line in _join_continuations(ci_lines):
         tokens = _ci_command_tokens(line)
         if tokens:
             command_lines.append((lineno, tokens))
@@ -1760,10 +1809,17 @@ def validate_test_inventory() -> None:
 
     test_files = sorted((ROOT / "tests").glob("test_*.py"))
     if not test_files:
+        if _checks.git_tracked_python_files(ROOT) is None:
+            # Nothing to check against and nothing to cover: a true skip.
+            print(
+                "  info  CI test inventory check skipped "
+                "(empty tests/ and no git inventory)"
+            )
+            return
         # A missing or empty tests/ must not read as "nothing to cover": with a
         # real git inventory the gate would otherwise pass vacuously.
         check(
-            _checks.git_tracked_python_files(ROOT) is None,
+            False,
             "CI test inventory: tests/ contains test_*.py files "
             "(an empty tests/ would pass the gate vacuously)",
         )

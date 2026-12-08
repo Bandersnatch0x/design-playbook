@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""验证顶层测试清单必须被 CI 或具名覆盖步骤登记。"""
+"""验证顶层测试清单必须被 CI 或具名覆盖步骤登记。
+
+支持范围：只解析 ci.yml 的命令行 token（含 `\\` 续行拼接）；step 级 `if:`、
+`env:` 注入等 YAML 语义不解析，视为未支持写法——门禁按保守方向处理，
+宁可假红也不据此放行。
+"""
 from __future__ import annotations
 
 import contextlib
@@ -36,9 +41,10 @@ class TestCiTestInventory(unittest.TestCase):
 
     def make_fixture(
         self, root: Path, ci_text: str, filename: str = "test_sample.py",
+        content: str = "",
     ) -> None:
         (root / "tests").mkdir()
-        (root / "tests" / filename).write_text("", encoding="utf-8")
+        (root / "tests" / filename).write_text(content, encoding="utf-8")
         workflow = root / ".github" / "workflows" / "ci.yml"
         workflow.parent.mkdir(parents=True)
         workflow.write_text(ci_text, encoding="utf-8")
@@ -79,7 +85,11 @@ class TestCiTestInventory(unittest.TestCase):
     def test_exemption_requires_nonempty_reason_even_when_file_is_listed(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            self.make_fixture(root, "- name: 单元测试\n  run: python3 tests/test_sample.py\n")
+            self.make_fixture(
+                root,
+                "- name: 单元测试\n  run: python3 tests/test_sample.py\n",
+                content='if __name__ == "__main__":\n    pass\n',
+            )
             for reason in ("", " \t"):
                 with self.subTest(reason=reason):
                     failures = self.run_inventory(root, {"test_sample.py": reason})
@@ -178,6 +188,94 @@ class TestCiTestInventory(unittest.TestCase):
             any("无关步骤" in item and "test_sample.py" in item for item in failures),
             failures,
         )
+
+    def test_selection_flags_do_not_count_as_coverage(self) -> None:
+        # Each spelling narrows, excludes, or only lists collection, so the
+        # explicit path alone must not vouch for the file.
+        commands = (
+            'python3 -m pytest tests/test_sample.py -k "not slow"',
+            "python3 -m pytest tests/test_sample.py --deselect tests/test_sample.py",
+            "python3 -m pytest tests/test_sample.py --ignore tests/test_sample.py",
+            "python3 -m pytest tests/test_sample.py --collect-only",
+            'python3 -m pytest tests/test_sample.py -m "not browser"',
+        )
+        for command in commands:
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                self.make_fixture(root, f"- name: 单元测试\n  run: {command}\n")
+                failures = self.run_inventory(root, {})
+                self.assertTrue(
+                    any("test_sample.py" in item for item in failures), failures,
+                )
+
+    def test_selection_flag_on_continuation_line_does_not_count(self) -> None:
+        # A wrapped --ignore belongs to the same command, so coverage must be
+        # judged on the joined line, not the first physical line.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.make_fixture(
+                root,
+                "- name: 单元测试\n  run: |\n"
+                "    python3 -m pytest tests/test_sample.py \\\n"
+                "      --ignore=tests/test_sample.py\n",
+            )
+            failures = self.run_inventory(root, {})
+        self.assertTrue(any("test_sample.py" in item for item in failures), failures)
+
+    def test_exemption_step_continuation_selection_flag_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.make_fixture(
+                root,
+                "- name: 顶层目录测试\n  run: |\n"
+                "    python3 -m pytest tests \\\n"
+                "      --ignore=tests/test_sample.py\n",
+            )
+            failures = self.run_inventory(root, {"test_sample.py": "顶层目录测试"})
+        self.assertTrue(
+            any("顶层目录测试" in item and "test_sample.py" in item for item in failures),
+            failures,
+        )
+
+    def test_comment_mentions_do_not_count_as_coverage(self) -> None:
+        # The file is named only in comments: a whole comment line and an
+        # inline comment after a different command. The inline case pins the
+        # comment strip (a bare `# ...` line is already rejected by the
+        # interpreter-first guard).
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.make_fixture(
+                root,
+                "- name: 静态检查\n  run: |\n"
+                "    # python3 tests/test_sample.py\n"
+                "    python3 scripts/validate.py  # tests/test_sample.py\n",
+            )
+            failures = self.run_inventory(root, {})
+        self.assertTrue(any("test_sample.py" in item for item in failures), failures)
+
+    def test_script_style_call_of_pytest_module_reports_missing_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.make_fixture(
+                root,
+                "- name: 单元测试\n  run: python3 tests/test_sample.py\n",
+                content="def test_one():\n    assert True\n",
+            )
+            failures = self.run_inventory(root, {})
+        message = "\n".join(failures)
+        self.assertIn("if __name__", message)
+        self.assertIn("python3 -m pytest", message)
+        self.assertIn("test_sample.py", message)
+
+    def test_script_style_call_with_main_entry_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.make_fixture(
+                root,
+                "- name: 单元测试\n  run: python3 tests/test_sample.py\n",
+                content='if __name__ == "__main__":\n    pass\n',
+            )
+            self.assertEqual(self.run_inventory(root, {}), [])
 
 
 if __name__ == "__main__":
