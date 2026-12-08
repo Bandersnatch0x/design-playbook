@@ -60,7 +60,8 @@ class RegistryTests(unittest.TestCase):
             [entry.id for entry in entries],
             [f"CRAFT-{i:02d}" for i in range(1, 9)]
             + ["A11Y-01", "RESP-01", "I18N-01", "PERF-01", "SEC-01",
-               # Issue #102 batch, appended in registration order.
+               # Issue #102 batch, appended as one registration batch
+               # (batch landing order; not date order).
                "COPY-01", "COPY-02", "COPY-03", "A11Y-02", "CRAFT-09",
                "CRAFT-10", "DECIDE-01",
                # 2026-09-19 batch: state-completeness family.
