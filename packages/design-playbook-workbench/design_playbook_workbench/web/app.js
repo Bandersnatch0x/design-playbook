@@ -4689,6 +4689,25 @@ function layerSelection(action) {
 
 // -- board and canvas lifecycle ------------------------------------------
 
+// 列表只描述它发起时的画布事实。详情的先后、本地编辑序号与丢弃代号任一
+// 在应答到达前变化，旧列表就不能重新载入当前画布：它既可能覆盖更新的
+// 详情，也可能用“同 id”绕过草稿结算，清掉在途期间产生的编辑。
+function canvasReadSnapshot() {
+  return {
+    detailSeq: PANEL_READ_SEQ.get("canvas-detail") || 0,
+    editSerial: state.canvasEditSerial,
+    draftEpoch: state.canvasDraftEpoch,
+  };
+}
+
+function canvasViewMovedOn(snapshot) {
+  return (
+    snapshot.detailSeq !== (PANEL_READ_SEQ.get("canvas-detail") || 0) ||
+    snapshot.editSerial !== state.canvasEditSerial ||
+    snapshot.draftEpoch !== state.canvasDraftEpoch
+  );
+}
+
 async function loadCanvases({ reloadSelected = true } = {}) {
   const failure = failureNotes.begin(elements.canvasError, "loadCanvases");
   const project = state.canvasProject;
@@ -4703,6 +4722,7 @@ async function loadCanvases({ reloadSelected = true } = {}) {
   // 变成过期。
   const scope = readScope(project);
   const token = beginPanelRead("canvas-list", elements.canvasPanel, scope);
+  const viewAtStart = canvasReadSnapshot();
   try {
     const payload = await api(ROUTES.canvases(project.projectId));
     if (!panelReadIsCurrent(token)) return;
@@ -4714,6 +4734,12 @@ async function loadCanvases({ reloadSelected = true } = {}) {
       option.value = row.canvasId;
       option.textContent = `${row.name}（${row.boardCount} 画板）`;
       elements.canvasSelect.appendChild(option);
+    }
+    // 应答落地前已经出现了更新的详情或编辑：只更新列表本身，当前视图与
+    // 它的草稿由那次更新的读取/编辑拥有。
+    if (canvasViewMovedOn(viewAtStart)) {
+      elements.canvasSelect.value = state.canvas ? state.canvas.canvasId : "";
+      return;
     }
     if (state.canvases.length === 0) {
       state.canvas = null;
@@ -4750,6 +4776,10 @@ async function loadCanvas(canvasId) {
   // 同一项目的不同画布由本族序号区分；项目归属仍由 live scope 校验。
   const scope = readScope(project);
   const token = beginPanelRead("canvas-detail", elements.canvasPanel, scope);
+  // 同一画布的重载也要看清草稿：请求在途期间排入的编辑或失败的保存，
+  // 比这次详情读取更新。
+  const editSerialAtStart = state.canvasEditSerial;
+  const draftEpochAtStart = state.canvasDraftEpoch;
   try {
     const payload = await api(
       ROUTES.canvas(project.projectId, canvasId)
@@ -4769,6 +4799,18 @@ async function loadCanvas(canvasId) {
         }
         return;
       }
+    }
+    // 同一画布的旧详情不能覆盖在它之后发生的事实：无论是新排入的命令、
+    // 一次明确的丢弃，还是仍未保存成功的草稿，采纳都会清空队列并宣称
+    // “已保存”。这些都留给本页当前状态，由草稿自己的保存入口收敛。
+    if (
+      state.canvas &&
+      state.canvas.canvasId === canvasId &&
+      (state.canvasEditSerial !== editSerialAtStart ||
+        state.canvasDraftEpoch !== draftEpochAtStart ||
+        canvasHasUnsavedEdits())
+    ) {
+      return;
     }
     state.canvas = payload.canvas;
     state.canvasCounter = payload.canvas.counter;

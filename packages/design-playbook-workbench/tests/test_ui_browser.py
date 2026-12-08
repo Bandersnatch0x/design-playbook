@@ -7489,6 +7489,107 @@ class WorkspaceNavigationOwnershipTest(unittest.TestCase):
         document = self._canvas_document(alpha, first)
         self.assertEqual(document["boards"][0]["nodes"][0]["layout"]["x"], 48)
 
+    # -- 旧列表/同画布重载不能接管在途期间的新详情或草稿 ---------------------
+
+    def _hold_canvas_list(self) -> list:
+        """扣住下一次画布列表读取的应答；服务端请求此刻已经真实执行。"""
+        held: list = []
+
+        def hold_list(route: Route) -> None:
+            held.append((route, route.fetch()))
+
+        self.page.route("**/api/v1/projects/*/canvases", hold_list)
+        return held
+
+    def _release_held_list(self, held: list, detail: list, needle: str) -> None:
+        """放行旧列表，并让（若仍会发起的）当前画布详情重载落地。
+
+        正确的实现不会再载入当前画布，所以这里只在很短窗口内确认没有这
+        次详情读取；这是对“没有发生”的检查，不是盲等页面稳定。
+        """
+        held[0][0].fulfill(response=held[0][1])
+        try:
+            route = self._wait_for(
+                lambda: detail[0] if detail else None,
+                "the stale reload's detail read",
+                timeout=2.0,
+            )
+        except AssertionError:
+            return
+        seen = self._watch_responses(needle)
+        route.continue_()
+        self._settle_response(seen, "the stale reload's detail")
+
+    def test_a_late_canvas_list_cannot_take_over_a_newer_draft(self) -> None:
+        # 在 X 上重新载入，列表应答挂起；期间切到 Y 并编辑。旧列表回来时
+        # 只能更新列表，不能再次载入 Y（同 id 会绕过草稿结算）并清掉队列。
+        alpha = self._register("Alpha")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        first = self._create_canvas("X 画布")
+        second = self._create_second_canvas(first, "Y 画布")
+
+        seen_first = self._watch_responses(f"/canvases/{first}")
+        self.page.select_option("#canvas-select", first)
+        self._settle_response(seen_first, "the X detail")
+
+        held = self._hold_canvas_list()
+        self.page.click("#canvas-reload")
+        self._wait_for(lambda: held, "the held canvas list")
+
+        seen_second = self._watch_responses(f"/canvases/{second}")
+        self.page.select_option("#canvas-select", second)
+        self._settle_response(seen_second, "the newer Y detail")
+        expect(self.page.locator("#canvas-select")).to_have_value(second)
+        self._make_a_dirty_draft()
+        expect(self.page.locator("#canvas-board option")).to_have_count(2)
+
+        detail: list = []
+        self.page.route(
+            f"**/api/v1/projects/{alpha}/canvases/{second}",
+            lambda route: detail.append(route),
+        )
+        self._release_held_list(held, detail, f"/canvases/{second}")
+
+        # 新草稿、队列、重试入口与离页保护都还在。
+        expect(self.page.locator("#canvas-select")).to_have_value(second)
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存失败")
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        expect(self.page.locator("#canvas-dirty-note")).to_be_visible()
+        expect(self.page.locator("#canvas-board option")).to_have_count(2)
+        self.assertTrue(self._leave_page_is_blocked())
+        # 草稿只在本页：被拒的编辑没有写进服务端。
+        self.assertEqual(len(self._canvas_document(alpha, second)["boards"]), 1)
+
+    def test_a_late_same_canvas_reload_cannot_clear_a_draft(self) -> None:
+        # 重载请求在途期间继续编辑同一画布；保存失败后旧应答不能覆盖文档、
+        # 清空队列或显示“已保存”。
+        alpha = self._register("Alpha")
+        self._open_page()
+        self._open_capability("Alpha", "canvas")
+        canvas_id = self._create_canvas("X 画布")
+
+        held = self._hold_canvas_list()
+        self.page.click("#canvas-reload")
+        self._wait_for(lambda: held, "the held canvas list")
+
+        self._make_a_dirty_draft()
+        expect(self.page.locator("#canvas-board option")).to_have_count(2)
+
+        detail: list = []
+        self.page.route(
+            f"**/api/v1/projects/{alpha}/canvases/{canvas_id}",
+            lambda route: detail.append(route),
+        )
+        self._release_held_list(held, detail, f"/canvases/{canvas_id}")
+
+        expect(self.page.locator("#canvas-save-state")).to_contain_text("保存失败")
+        expect(self.page.locator("#canvas-retry")).to_be_visible()
+        expect(self.page.locator("#canvas-dirty-note")).to_be_visible()
+        expect(self.page.locator("#canvas-board option")).to_have_count(2)
+        self.assertTrue(self._leave_page_is_blocked())
+        self.assertEqual(len(self._canvas_document(alpha, canvas_id)["boards"]), 1)
+
     def test_a_project_switch_clears_the_previous_canvas_context_surface(self) -> None:
         self._register("Alpha")
         self._register("Beta")
