@@ -30,6 +30,11 @@ if str(PKG) not in sys.path:
     sys.path.insert(0, str(PKG))
 
 from design_playbook.scripts.g11_coverage import check_sampling_matrix  # noqa: E402
+from design_playbook.scripts.g8_run_registry import (  # noqa: E402
+    check_g8_run,
+    load_registry,
+)
+from design_playbook.scripts.run_profile import parse_run_profile  # noqa: E402
 
 P3_BASE = PKG / "examples" / "export-upgrade"
 P3_RUN = P3_BASE / "run"
@@ -280,6 +285,38 @@ class DogfoodFixtureTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for needle in ("tier P3", "E3", "R3 x1, R4 x1", "verdict: Pass"):
             self.assertIn(needle, result.stdout)
+
+
+class ShowcaseG8CoverageTests(unittest.TestCase):
+    """T-182: the archived showcase run keeps a complete G8 row set.
+
+    The case-reader run predates several registry entries; its craft-guard
+    carries an explicit archive-completion block. This pins that block so a
+    missing row cannot reappear silently.
+    """
+
+    SHOWCASE_RUN = PKG / "showcase" / "case-reader" / "run"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.entries, _ = load_registry()
+        cls.craft_text = (cls.SHOWCASE_RUN / "craft-guard.md").read_text(
+            encoding="utf-8")
+        profile = parse_run_profile(
+            (cls.SHOWCASE_RUN / "plan.md").read_text(encoding="utf-8"))
+        cls.tier = profile.tier if profile is not None else None
+
+    def test_showcase_run_has_every_required_row(self) -> None:
+        self.assertEqual(self.tier, "P2")
+        self.assertEqual(check_g8_run(self.craft_text, self.entries, self.tier), [])
+
+    def test_dropping_one_row_is_reported(self) -> None:
+        lines = [line for line in self.craft_text.splitlines()
+                 if not line.startswith("| STATE-05@")]
+        self.assertEqual(len(lines), len(self.craft_text.splitlines()) - 1)
+        findings = check_g8_run("\n".join(lines) + "\n", self.entries, self.tier)
+        self.assertIn("G8.run_missing_row", _rules(findings))
+        self.assertTrue(any("STATE-05" in item.message for item in findings))
 
 
 class DocLinkSelfCheckTests(unittest.TestCase):

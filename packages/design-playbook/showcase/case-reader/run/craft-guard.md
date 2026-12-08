@@ -30,3 +30,22 @@ Historical review recorded no hits or blocked rows for the evaluated entries abo
 | ID@ver | Applicability | Predicate reason / missing proof | Result | Rendered evidence | Source evidence | Exception check | Positive fix |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | CRAFT-12@1 | blocked | 条目 2026-12-03 注册，晚于本 run 存档；未采集首屏、重复区块与 brief、基线及方向决策的渲染和源码对照 | - | - | - | - | - |
+
+The block below completes the historical archive for entries registered after this run was recorded (2026-09-08). Each row records only that the entry did not exist when the run was archived and that no evidence was collected for it. This is an archive completion record, not a re-review: it does not re-open, re-evaluate, or change any verdict or evidence reference recorded above.
+
+| ID@ver | Applicability | Predicate reason / missing proof | Result | Rendered evidence | Source evidence | Exception check | Positive fix |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| STATE-01@2 | blocked | 条目于 2026-09-19 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
+| STATE-02@2 | blocked | 条目于 2026-09-19 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
+| STATE-03@2 | blocked | 条目于 2026-09-19 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
+| A11Y-03@1 | blocked | 条目于 2026-10-10 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
+| A11Y-04@1 | blocked | 条目于 2026-10-10 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
+| A11Y-05@1 | blocked | 条目于 2026-10-10 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
+| A11Y-06@1 | blocked | 条目于 2026-10-10 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
+| SEC-02@1 | blocked | 条目于 2026-10-10 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
+| STATE-04@1 | blocked | 条目于 2026-10-10 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
+| STATE-05@1 | blocked | 条目于 2026-12-08 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
+| STATE-06@1 | blocked | 条目于 2026-12-08 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
+| STATE-07@1 | blocked | 条目于 2026-12-08 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
+| STATE-08@1 | blocked | 条目于 2026-12-08 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
+| CRAFT-11@1 | blocked | 条目于 2026-10-10 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
