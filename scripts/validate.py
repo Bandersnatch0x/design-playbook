@@ -991,22 +991,24 @@ def validate_registry(banned: re.Pattern[str]) -> list[rules_registry.RuleEntry]
     _registry_craft_ids = tuple(
         entry.id for entry in registry_entries if entry.id.startswith("CRAFT-")
     )
-    # Order semantics: entries are appended batch by batch in registration
-    # batch landing order, with entries numbered in order within each batch.
-    # This is not registration-date order: a batch registered earlier can
-    # land after a later-dated batch (for example CRAFT-11, registered
-    # 2026-10-10, lands after the 2026-12-08 STATE batch because its batch
-    # appended later). The tuple below must match the index order in rules.md.
+    # Order semantics: the order line in rules.md is maintained by hand, and
+    # the tuple below must match it exactly — that is why the ids are spelled
+    # out here instead of derived from the registry. New entries usually
+    # append at the tail (CRAFT-12, registered 2026-12-03, sits last), but a
+    # batch may also be inserted next to its own family: the 2026-12-08 STATE
+    # batch was inserted right after STATE-04, so CRAFT-11 (registered
+    # 2026-10-10) and CRAFT-12 (registered 2026-12-03) end up after it. The
+    # order is not registration-date order.
     expected_registry_ids = tuple(
         list(_registry_craft_ids[:8])
         + ["A11Y-01", "RESP-01", "I18N-01", "PERF-01", "SEC-01"]
         # Issue #102 batch: copy family, keyboard focus, source-craft pair,
-        # decision hygiene — appended after SEC-01 as one registration batch.
+        # decision hygiene — one registration batch after SEC-01.
         + ["COPY-01", "COPY-02", "COPY-03", "A11Y-02"]
         + list(_registry_craft_ids[8:10])
         + ["DECIDE-01"]
         # 2026-09-19 batch: state-completeness family (pending / zero-data /
-        # failure feedback) — appended as one registration batch.
+        # failure feedback) — one registration batch.
         + ["STATE-01", "STATE-02", "STATE-03"]
         # 2026-10-10 Stage S batch (ADR-0048): measured accessibility floors,
         # dialog semantics, transient feedback and scale conformance.
