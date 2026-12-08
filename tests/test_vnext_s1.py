@@ -67,7 +67,10 @@ class RegistryTests(unittest.TestCase):
                "STATE-01", "STATE-02", "STATE-03",
                # 2026-10-10 Stage S batch (ADR-0048).
                "A11Y-03", "A11Y-04", "A11Y-05", "A11Y-06", "SEC-02",
-               "STATE-04", "CRAFT-11", "CRAFT-12"],
+               "STATE-04",
+               # 2026-12-08 batch: agent run-state vocabulary.
+               "STATE-05", "STATE-06", "STATE-07", "STATE-08",
+               "CRAFT-11", "CRAFT-12"],
         )
         self.assertEqual(
             rules_registry.validate_registry(entries), [])

@@ -52,6 +52,15 @@ schema 2 adds the L2-L5 structured field blocks (per-page duty table, path table
 | --- | --- | --- | --- | --- | --- |
 | <page-id> | <value or not applicable (reason)> | <value> | <value> | <value> | <value> |
 
+### Run-state matrix
+
+Required only for a panel that carries an agent run; every other page writes one row of `not applicable (reason)`. The five-state matrix above is unchanged and is not replaced by this table. A run-state value may be cited from L6 as the capture seed `state=<run-state>`.
+
+| Page | idle | streaming | awaiting approval | paused | resumed | ended |
+| --- | --- | --- | --- | --- | --- | --- |
+| <page-id> | <what the panel shows before a run starts> | <what shows the current step and its progress> | <what the approval surface shows and offers> | <why it stopped and what resuming does> | <which step continues and what output is kept> | <completed / cancelled / failed, plus finished and unfinished steps and the next owner> |
+| <page-id without a run> | not applicable (reason) | not applicable (reason) | not applicable (reason) | not applicable (reason) | not applicable (reason) | not applicable (reason) |
+
 ## L6 Acceptance criteria
 - Each acceptance criterion is a top-level list item containing `Given`, then `When`, then `Then` in that fixed order. State its required evidence. Cite a reachable path from the L3 path table as `(path: P<n>)`.
   - Required evidence: <screenshot | a11y_tree | interaction_trace | automated_check | declaration_coverage>[; state=<state>][; viewport=<w>x<h>]

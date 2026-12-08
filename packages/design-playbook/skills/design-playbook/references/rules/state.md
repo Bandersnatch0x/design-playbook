@@ -120,3 +120,123 @@ fix: keep failures and required actions in a persistent region, and use the noti
 related: STATE-03@2, PERF-01@2
 history: 1 | 2026-10-10 | docs | initial registration, benchmark-informed transient-feedback entry; timing numbers are this registry's own rule
 ```
+
+## STATE-05 — Run progress bound to the step
+
+```yaml
+id: STATE-05
+version: 1
+title: Run progress bound to the step
+statement: A surface carrying a running agent presents progress bound to the step being executed — naming what the run is doing and where that step sits (observable); a bare spinner or a run-wide progress bar that stands for the whole run leaves users unable to tell whether work is advancing or stuck (user impact).
+capability-domain: D4
+executes-in: D4:cross-cutting
+authority: usability-heuristic
+applicability-applicable: run has Fill output and the surface carries an agent run with more than one step
+applicability-not-applicable: no agent run in the audited scope, or the run is declared as one indivisible step (observable reason required)
+applicability-blocked: running states cannot be reached or captured with the available evidence surface
+check-type: protocol-check
+check-inputs: rendered running state per step; the run events they bind to and the step identifier those events carry
+signals-rendered: a running surface whose only progress signal is a bare spinner; a run-wide percentage bar with no current-step label while a step executes; a step list that shows no state change as the run advances
+signals-source: a progress channel that carries only a global percentage; run events that never bind progress to a step identifier
+evidence-layers: rendered>=1, source>=1, interaction>=1
+evidence-method: runtime-observation
+severity-default: S2 / fact
+exceptions: runs whose every step completes within a single frame on the audited device (the progress would only flash); a run declared as one indivisible operation with a named step
+false-positives: progress bound to the current step that names what is happening and updates as the run advances; a background prefetch not tied to a visible run
+owner: craft -> R4
+provenance: benchmark-input-only
+status: advisory
+fix: bind the visible progress to the current step of the run, naming what the run is doing and where that step sits, so a stall reads as a stall rather than as a slow whole (STATE-01 covers pending feedback on operations that are not agent runs)
+related: STATE-01@2, PERF-01@2
+history: 1 | 2026-12-08 | docs | initial registration, benchmark-informed run-state entry in first-party wording; scope is a running agent's step-bound progress
+```
+
+## STATE-06 — Approval surface elements
+
+```yaml
+id: STATE-06
+version: 1
+title: Approval surface elements
+statement: A run stopped at a human decision point presents the action awaiting approval, the object it acts on, whether that action is reversible, and its cost, and offers observable responses for approve, approve with modification, and refuse or exit (observable); a bare confirm and cancel pair leaves users approving an action they cannot evaluate (user impact).
+capability-domain: D4
+executes-in: D4:cross-cutting
+authority: usability-heuristic
+applicability-applicable: run has Fill output and the surface carries a run that stops at a human decision point
+applicability-not-applicable: no approval point in the audited scope (observable reason required)
+applicability-blocked: approval states cannot be reached or captured with the available evidence surface
+check-type: protocol-check
+check-inputs: rendered approval surface; the approval payload it renders (action, target, reversibility, cost) and the response branches it binds
+signals-rendered: an approval surface that shows only confirm and cancel; a request that names neither the action nor the object it changes; an approval that states no reversibility or cost; no path to modify the proposal before approving
+signals-source: an approval state with a single accept branch and no refuse or exit branch; an approval payload that carries no action or target identifier
+evidence-layers: rendered>=1, source>=1, interaction>=1
+evidence-method: runtime-observation
+severity-default: S2 / fact
+exceptions: approvals whose declared contract makes a single binary decision sufficient and names the reason (spec or verified baseline); an irreversible action may still offer only refuse, but its irreversibility must be stated
+false-positives: an approval surface that names action and target, states reversibility and cost, and offers approve / modify-then-approve / refuse
+owner: craft -> R4
+provenance: benchmark-input-only
+status: advisory
+fix: render the approval as a decision surface that names the action and its object, states reversibility and cost, and provides approve, approve-with-modification, and refuse-or-exit; confirm plus cancel alone is incomplete regardless of styling
+related: STATE-03@2, DECIDE-01@1
+history: 1 | 2026-12-08 | docs | initial registration, benchmark-informed run-state entry in first-party wording; scope is the elements of a run's approval surface
+```
+
+## STATE-07 — Pause and resume continuity
+
+```yaml
+id: STATE-07
+version: 1
+title: Pause and resume continuity
+statement: A paused run states why it stopped and what resuming will do, and a resumed run keeps its run identity and existing output, showing the step it continues from without silently re-running completed steps (observable); a resumption that restarts the run, or that hides where it continues, makes users pay twice and lose trust in the output (user impact).
+capability-domain: D4
+executes-in: D4:cross-cutting
+authority: usability-heuristic
+applicability-applicable: run has Fill output and the surface carries a run that can pause and resume
+applicability-not-applicable: no pausable run in the audited scope, or the run is declared non-resumable and ends on interruption (observable reason required)
+applicability-blocked: pause or resume states cannot be reached or captured with the available evidence surface
+check-type: protocol-check
+check-inputs: rendered paused and resumed states; the run state that carries identity and completed-step marks across the interruption
+signals-rendered: a paused state with no stop reason; a resumed run shown as a fresh run with no prior output; a resume that re-executes a step already marked complete without announcing the replay
+signals-source: resume handling that creates a new run identity; a resume path that clears completed-step state; a pause state with no reason bound to the rendered notice
+evidence-layers: rendered>=1, source>=1, interaction>=1
+evidence-method: runtime-observation
+severity-default: S2 / fact
+exceptions: a run declared non-resumable, which must then end under STATE-08 rather than offer a resume that starts over
+false-positives: a resumed run that keeps its identity and completed output and shows the continuing step; a deliberate replay of a step that is announced as a replay
+owner: craft -> R4
+provenance: benchmark-input-only
+status: advisory
+fix: on pause, state the reason and the consequence of resuming; on resume, keep the run identity and existing output, surface the step it continues from, and never silently re-run completed steps
+related: STATE-05@1, STATE-08@1
+history: 1 | 2026-12-08 | docs | initial registration, benchmark-informed run-state entry in first-party wording; scope is pause explanation and resume continuity
+```
+
+## STATE-08 — Truthful terminal state
+
+```yaml
+id: STATE-08
+version: 1
+title: Truthful terminal state
+statement: An ended run distinguishes completed, cancelled, and failed, lists which steps finished and which did not, and names who acts next (observable); folding a cancellation into failure or completion, or ending without the unfinished list, leaves users unsure whether work remains and who owes it (user impact).
+capability-domain: D4
+executes-in: D4:cross-cutting
+authority: usability-heuristic
+applicability-applicable: run has Fill output and the surface carries a run that reaches a terminal state
+applicability-not-applicable: no run in the audited scope (observable reason required)
+applicability-blocked: terminal states cannot be reached or captured with the available evidence surface
+check-type: protocol-check
+check-inputs: rendered terminal state per outcome; the terminal classification written by the run and its per-step outcome records
+signals-rendered: a cancelled run shown as failed or completed; a failed run shown as completed; an ended surface that lists neither finished nor unfinished steps; no next owner on any terminal state
+signals-source: terminal resolution that maps cancel into the failure branch; an end-of-run path that writes no per-step outcome
+evidence-layers: rendered>=1, source>=1, interaction>=1
+evidence-method: runtime-observation
+severity-default: S2 / fact
+exceptions: an ended state whose declared contract intentionally withholds step detail for an expert audience — it still names the terminal class and the next owner
+false-positives: an ended surface that names the terminal class, lists finished and unfinished steps, and names the next owner
+owner: craft -> R4
+provenance: benchmark-input-only
+status: advisory
+fix: resolve the run into one of completed / cancelled / failed, list the steps on each side of that line, and name the next owner; never present a cancellation as failure or completion (STATE-03 covers recovery affordances for a failed operation, not terminal classification)
+related: STATE-03@2, STATE-07@1
+history: 1 | 2026-12-08 | docs | initial registration, benchmark-informed run-state entry in first-party wording; scope is terminal-state classification and the unfinished list
+```

@@ -34,6 +34,19 @@ Keep an explicit `Unreviewed domains:` line in Coverage. Include every `not revi
 | Button hardcodes hex (e.g. `#4f46e5`) | Code violates conventions | `design` token |
 | List degrades to card wall | Wrong layout | `template` |
 
+## Agent-run surfaces
+
+A panel that carries an agent run is evidenced through the spec's run-state matrix (idle / streaming / awaiting approval / paused / resumed / ended), not through the five-state matrix alone. Capture each reachable run state and judge it against STATE-05…08; cite the rule id and the captured state in the finding rather than restating its judgment text.
+
+Record a finding when any of these is observed:
+
+- the surface is streaming with no progress bound to the current step (STATE-05);
+- awaiting approval is drawn as loading, or the approval surface omits the action, its object, reversibility, cost, or the response branches (STATE-06);
+- after resume the run cannot show which step continues, or completed steps are re-run silently (STATE-07);
+- a cancellation is shown as failed or completed, or an ended run omits the finished/unfinished steps and the next owner (STATE-08).
+
+A run state that cannot be reached with the available evidence surface is recorded as blocked in Coverage, not as passing.
+
 ## Prohibited
 
 - "Could be improved overall" with no specific pointer, not valid

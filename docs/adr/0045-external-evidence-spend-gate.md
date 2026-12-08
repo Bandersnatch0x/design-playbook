@@ -643,3 +643,17 @@ The record binds to `contentSha256`: SHA-256 over HEAD's tracked entries with
 this ADR excluded, so the approval names the exact tree it authorizes. A change
 to any tracked file other than this ADR invalidates the binding until a new
 decision is recorded.
+
+## Amendment (2026-12-08): 运行态词汇的有界例外
+
+维护者于 2026-12-08 明确授权本例外：规则注册表新增四条运行态条目
+（STATE-05 运行进度绑定、STATE-06 审批面要素、STATE-07 暂停与恢复连续性、
+STATE-08 终态如实呈现），并为承载 agent 运行的面板在 ux-spec 中增加运行态矩阵。
+依据是规格 `2026-12-08-agent-run-states.md` 记录的两项事实：既有规则只覆盖
+pending / 空数据 / 失败 / 瞬时提示，五态矩阵只覆盖 initial / loading / success /
+failure / empty；审批、暂停恢复与终态区分没有可判据的登记面。范围限于一处规则部件
+（`references/rules/state.md`）、其索引 order 行、ux-spec 的 SKILL 与模板、
+evaluator 的取证指引，以及相应测试与文档记录。非目标：不改 runtime、Console、
+Preview schema 或任何 MCP 工具；不改 STATE-01…04 的语义与阈值；不为规则新增自动
+检测脚本；不触碰 T-171 冻结字节、发布流程与 Workbench 迁移边界。本例外不整体解除
+本 ADR 的支出闸门；授权不等于实现或验收通过，交付仍需该票的完整仓库门禁与两轴评审。

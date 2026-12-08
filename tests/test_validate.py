@@ -589,7 +589,7 @@ class ValidateGateTests(unittest.TestCase):
         self.assertIn("PERF-01: measured-threshold entry has no threshold field", result.stdout)
 
     def test_thirty_first_registry_entry_trips_the_split_clause(self) -> None:
-        # 真实注册表已有 31 条；合为单文件后校验器必须报告超过分拆上限。
+        # 真实注册表已有 35 条；合为单文件后校验器必须报告超过分拆上限。
         references = self._pkg("skills", "design-playbook", "references")
         parts = sorted((references / "rules").glob("*.md"))
         self.assertTrue(parts)
@@ -597,12 +597,12 @@ class ValidateGateTests(unittest.TestCase):
         (references / "rules.md").write_text(text, encoding="utf-8")
         result = self.validate()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("FAIL  registry within the single-file limits (31 entries", result.stdout)
+        self.assertIn("FAIL  registry within the single-file limits (35 entries", result.stdout)
 
     def test_split_layout_satisfies_the_split_clause(self) -> None:
         result = self.validate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("ok    registry within the single-file limits (31 entries", result.stdout)
+        self.assertIn("ok    registry within the single-file limits (35 entries", result.stdout)
 
     def test_external_name_in_a_skill_fails(self) -> None:
         craft = self._pkg("skills", "craft-guard", "references", "craft.md")

@@ -1002,6 +1002,8 @@ def validate_registry(banned: re.Pattern[str]) -> list[rules_registry.RuleEntry]
         # 2026-10-10 Stage S batch (ADR-0048): measured accessibility floors,
         # dialog semantics, transient feedback and scale conformance.
         + ["A11Y-03", "A11Y-04", "A11Y-05", "A11Y-06", "SEC-02", "STATE-04"]
+        # 2026-12-08 batch: agent run-state vocabulary (ADR-0045 amendment).
+        + ["STATE-05", "STATE-06", "STATE-07", "STATE-08"]
         + list(_registry_craft_ids[10:])
     )
     registry_ids = tuple(entry.id for entry in registry_entries)
