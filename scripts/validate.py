@@ -37,6 +37,8 @@ import rules_registry  # noqa: E402
 import self_audit  # noqa: E402
 
 failures: list[str] = []
+# 文件名 → 已覆盖该文件的 CI step 名；空值不能作为豁免理由。
+TEST_INVENTORY_EXEMPT: dict[str, str] = {}
 
 
 def check(cond: bool, msg: str) -> None:
@@ -1608,6 +1610,47 @@ def validate_skill_contracts() -> None:
     check_skill_prose(verdict, "ui-evaluator pass requires all evidence rows", anchor="### 4. Verdict")
 
 
+def validate_test_inventory() -> None:
+    print("== CI 测试清单完整性 ==")
+    workflow = ROOT / ".github" / "workflows" / "ci.yml"
+    if not workflow.is_file():
+        # ponytail: 既有无 Git、无 workflow 的局部复制夹具不承担 CI 清单校验。
+        if _checks.git_tracked_python_files(ROOT) is None:
+            print("  info  CI 测试清单检查跳过（局部树没有 Git 清单或 ci.yml）")
+            return
+        check(False, "CI 测试清单缺少 .github/workflows/ci.yml；请恢复该文件")
+        return
+
+    ci_text = workflow.read_text(encoding="utf-8")
+    # 注释掉的命令和 --ignore= 排除项都不算覆盖：否则把失败的测试注释掉或
+    # 从 broad pytest 里排除掉，门禁就会变绿。
+    ci_code = re.sub(
+        r"--ignore=\S+",
+        "",
+        "\n".join(
+            line for line in ci_text.splitlines() if not line.lstrip().startswith("#")
+        ),
+    )
+    for filename, step in sorted(TEST_INVENTORY_EXEMPT.items()):
+        check(
+            bool(step.strip()) and f"- name: {step}\n" in ci_code,
+            f"TEST_INVENTORY_EXEMPT[{filename!r}] 必须注明覆盖它的现有 CI step 名"
+            f"作为豁免理由（当前值：{step!r}）",
+        )
+    for test_file in sorted((ROOT / "tests").glob("test_*.py")):
+        # 路径前不能是 / 或词字符：否则 packages/x/tests/<同名>.py 会被误当成
+        # 顶层 tests/<同名>.py 的覆盖证据（本仓确实存在同名文件）。
+        covered = re.search(
+            rf"(?<![\w./-])tests/{re.escape(test_file.name)}(?![\w.])", ci_code,
+        )
+        check(
+            covered is not None or test_file.name in TEST_INVENTORY_EXEMPT,
+            f"{test_file.name} 必须被 CI 覆盖：在 ci.yml 中追加 "
+            f"python3 tests/{test_file.name}，或登记到 TEST_INVENTORY_EXEMPT "
+            "并以覆盖它的现有 step 名注明理由",
+        )
+
+
 def validate_test_executability() -> None:
     print("== Test executability (no tracked test file is unreachable) ==")
     # A tracked test file runs one of two ways: pytest collects it (needs a test_*
@@ -1726,6 +1769,7 @@ CHECKS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("validate_motion_limits", (), ()),
     ("validate_important_limits", (), ()),
     ("validate_skill_contracts", (), ()),
+    ("validate_test_inventory", (), ()),
     ("validate_test_executability", (), ()),
     ("validate_ruff", (), ()),
     ("validate_run_aggregate", (), ()),
