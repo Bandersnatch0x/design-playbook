@@ -204,7 +204,7 @@ An empty Findings block is a fact, not an omission: keep the `## Findings` headi
 Keep entries concise, but never drop a criterion, a necessary finding, or a matrix cell for length. Do not replace content with a truncation marker, and do not switch models to fit a limit.
 
 Coverage levels:
-- **exhaustive**: primary path, required rare paths, and per-page five-state matrix, with no exceptions.
+- **exhaustive**: primary path, required rare paths, and per-page five-state matrix — plus the run-state matrix for any panel carrying an agent run — with no exceptions.
 - **sampled**: edge cases by five-state x page matrix, with reasons recorded.
 - **explicit unreviewed**: everything else, never defaults to pass. Unreviewed is not pass: it produces no pass contribution.
 

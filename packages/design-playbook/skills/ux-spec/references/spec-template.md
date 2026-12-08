@@ -2,7 +2,7 @@
 
 # [Feature Name] Interaction Design Spec
 
-schema 2 adds the L2-L5 structured field blocks (per-page duty table, path table, per-page five-state matrix) consumed by the deepened G1 gate. Legacy schema-1 specs are not re-checked. New runs author against this template.
+schema 2 adds the L2-L5 structured field blocks (per-page duty table, path table, per-page five-state matrix, and the run-state matrix for panels carrying an agent run) consumed by the deepened G1 gate. Legacy schema-1 specs are not re-checked. New runs author against this template.
 
 ## L1 Positioning and intent
 - User-visible goal:

@@ -44,7 +44,7 @@ Produce the question queue (T1 first; ≤3 questions per batch. Every question n
 
 **S2 CLARIFY**, present batches (≤3), user answers. Log `asked`/`answered` with each question's impact note. A refused T1 answer downgrades to an **explicit-risk assumption** into CP-C (never a silent `assumed`). After 2 consecutive batches without new T1 information, remaining T2/T3 items must convert to the assumption plan (fatigue cap; session soft cap 9 questions).
 
-**S3 DRAFT**, draft L1-L6 from confirmed values + registered assumptions. A materially different IA or primary-path alternative surfaced while drafting becomes a T2 question back to S2. Allow at most one such jump per drafting round. T4 local choices land directly in the draft. Draft the L2-L5 structured fields (per-page duty table, path table, per-page five-state matrix, see the template).
+**S3 DRAFT**, draft L1-L6 from confirmed values + registered assumptions. A materially different IA or primary-path alternative surfaced while drafting becomes a T2 question back to S2. Allow at most one such jump per drafting round. T4 local choices land directly in the draft. Draft the L2-L5 structured fields (per-page duty table, path table, per-page five-state matrix — plus the run-state matrix for any panel carrying an agent run, see the template).
 
 **S4 CONFIRM.** Present confirmation batches:
 - **CP-A** intent: ≤4 items covering goal, target user, success criteria wording, and non-goals.
