@@ -127,6 +127,58 @@ class TestCiTestInventory(unittest.TestCase):
             failures = self.run_inventory(root, {})
         self.assertTrue(any("test_sample.py" in item for item in failures), failures)
 
+    def test_suffix_variants_do_not_count_as_coverage(self) -> None:
+        # A token match, not a prefix: test_sample.py-bak / ~ / + name other
+        # files that pytest cannot run.
+        for suffix in ("-bak", "~", "+"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                self.make_fixture(
+                    root,
+                    f"- name: 单元测试\n  run: python3 tests/test_sample.py{suffix}\n",
+                )
+                failures = self.run_inventory(root, {})
+                self.assertTrue(
+                    any("test_sample.py" in item for item in failures), failures,
+                )
+
+    def test_dot_slash_prefix_counts_as_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.make_fixture(
+                root,
+                "- name: 单元测试\n  run: python3 -m pytest ./tests/test_sample.py -q\n",
+            )
+            self.assertEqual(self.run_inventory(root, {}), [])
+
+    def test_empty_tests_directory_with_git_inventory_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "tests").mkdir()
+            workflow = root / ".github" / "workflows" / "ci.yml"
+            workflow.parent.mkdir(parents=True)
+            workflow.write_text("- name: 单元测试\n", encoding="utf-8")
+            with patch.object(
+                validator._checks,
+                "git_tracked_python_files",
+                lambda _root: ("tests/test_sample.py",),
+            ):
+                failures = self.run_inventory(root, {})
+        self.assertTrue(any("test_*.py" in item for item in failures), failures)
+
+    def test_exemption_step_must_run_pytest_over_tests_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.make_fixture(
+                root,
+                "- name: 无关步骤\n  run: python3 scripts/validate.py\n",
+            )
+            failures = self.run_inventory(root, {"test_sample.py": "无关步骤"})
+        self.assertTrue(
+            any("无关步骤" in item and "test_sample.py" in item for item in failures),
+            failures,
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

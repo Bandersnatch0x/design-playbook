@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -37,7 +38,7 @@ import rules_registry  # noqa: E402
 import self_audit  # noqa: E402
 
 failures: list[str] = []
-# 文件名 → 已覆盖该文件的 CI step 名；空值不能作为豁免理由。
+# filename -> CI step that covers it; an empty value is never a valid reason.
 TEST_INVENTORY_EXEMPT: dict[str, str] = {}
 
 
@@ -1610,44 +1611,187 @@ def validate_skill_contracts() -> None:
     check_skill_prose(verdict, "ui-evaluator pass requires all evidence rows", anchor="### 4. Verdict")
 
 
+def _ci_command_tokens(raw_line: str) -> list[str]:
+    """Split one workflow line into shell tokens, or [] when it is not a command.
+
+    Only a line whose first effective token is an interpreter can register
+    coverage or a script invocation, so YAML layout is reduced first: comment
+    lines, the ``- `` list marker, and an inline ``run:`` key. Both spellings
+    are read — one-line (``run: python3 ...``) and block (``run: |`` with
+    indented command lines).
+    """
+    line = raw_line.strip()
+    if not line or line.startswith("#"):
+        return []
+    line = re.split(r"\s#", line, maxsplit=1)[0].strip()
+    if not line:
+        return []
+    if line.startswith("- "):
+        line = line[2:].strip()
+    if line.startswith("run:"):
+        line = line[len("run:"):].strip()
+        if line in ("", "|", "|-", "|+", ">", ">-", ">+"):
+            return []
+    try:
+        return shlex.split(line, comments=False)
+    except ValueError:
+        return line.split()
+
+
+_ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_INTERPRETERS = ("python", "python3", "pytest")
+
+
+def _first_command_token(tokens: list[str]) -> int | None:
+    """Index of the first token that is not a leading ``NAME=value`` assignment."""
+    for index, token in enumerate(tokens):
+        if not _ENV_ASSIGNMENT.match(token):
+            return index
+    return None
+
+
+def _normalize_test_path(token: str) -> str:
+    """Strip ``./`` so both spellings of tests/<name>.py compare equal."""
+    return token[2:] if token.startswith("./") else token
+
+
+def _line_disables_collection(tokens: list[str]) -> bool:
+    """A line that narrows or excludes collection cannot vouch for any file."""
+    return any(
+        token in ("-k", "--ignore", "--deselect")
+        or token.startswith("--ignore=")
+        or token.startswith("--deselect=")
+        or (token.startswith("-k") and not token.startswith("--"))
+        for token in tokens
+    )
+
+
+def _line_covers(tokens: list[str], filename: str) -> bool:
+    """Whether one workflow command line runs top-level ``tests/<filename>``."""
+    if _line_disables_collection(tokens):
+        return False
+    first = _first_command_token(tokens)
+    if first is None or tokens[first] not in _INTERPRETERS:
+        return False
+    target = f"tests/{filename}"
+    return any(_normalize_test_path(token) == target for token in tokens)
+
+
+def _script_style_test(tokens: list[str]) -> str | None:
+    """The top-level test filename when this line runs it directly as a script."""
+    if _line_disables_collection(tokens):
+        return None
+    first = _first_command_token(tokens)
+    if first is None or tokens[first] not in ("python", "python3"):
+        return None
+    if first + 1 >= len(tokens):
+        return None
+    path = _normalize_test_path(tokens[first + 1])
+    if not path.startswith("tests/"):
+        return None
+    name = path[len("tests/"):]
+    if "/" in name or not name.endswith(".py"):
+        return None
+    return name
+
+
+def _step_block(ci_lines: list[str], step: str) -> list[str] | None:
+    """The lines of the step named ``step``, up to the next sibling ``- `` item."""
+    needle = f"- name: {step}"
+    for index, line in enumerate(ci_lines):
+        if line.strip() != needle:
+            continue
+        indent = len(line) - len(line.lstrip())
+        block = [line]
+        for following in ci_lines[index + 1:]:
+            if (
+                following.strip().startswith("- ")
+                and len(following) - len(following.lstrip()) == indent
+            ):
+                break
+            block.append(following)
+        return block
+    return None
+
+
+def _step_covers_tests_dir(block: list[str]) -> bool:
+    """Whether the step runs pytest over the tests directory as a whole."""
+    saw_pytest = False
+    saw_tests_dir = False
+    for line in block:
+        tokens = _ci_command_tokens(line)
+        if not tokens or _line_disables_collection(tokens):
+            continue
+        first = _first_command_token(tokens)
+        if first is None or tokens[first] not in _INTERPRETERS:
+            continue
+        saw_pytest = saw_pytest or "pytest" in tokens
+        saw_tests_dir = saw_tests_dir or any(
+            _normalize_test_path(token).rstrip("/") == "tests" for token in tokens
+        )
+    return saw_pytest and saw_tests_dir
+
+
 def validate_test_inventory() -> None:
-    print("== CI 测试清单完整性 ==")
+    print("== CI test inventory (every top-level test file is registered) ==")
     workflow = ROOT / ".github" / "workflows" / "ci.yml"
     if not workflow.is_file():
         # ponytail: 既有无 Git、无 workflow 的局部复制夹具不承担 CI 清单校验。
         if _checks.git_tracked_python_files(ROOT) is None:
-            print("  info  CI 测试清单检查跳过（局部树没有 Git 清单或 ci.yml）")
+            print("  info  CI test inventory check skipped (no git inventory or ci.yml)")
             return
-        check(False, "CI 测试清单缺少 .github/workflows/ci.yml；请恢复该文件")
+        check(False, "CI test inventory: .github/workflows/ci.yml is missing; restore it")
         return
 
-    ci_text = workflow.read_text(encoding="utf-8")
-    # 注释掉的命令和 --ignore= 排除项都不算覆盖：否则把失败的测试注释掉或
-    # 从 broad pytest 里排除掉，门禁就会变绿。
-    ci_code = re.sub(
-        r"--ignore=\S+",
-        "",
-        "\n".join(
-            line for line in ci_text.splitlines() if not line.lstrip().startswith("#")
-        ),
-    )
+    ci_lines = workflow.read_text(encoding="utf-8").splitlines()
+    command_lines: list[tuple[int, list[str]]] = []
+    for lineno, line in enumerate(ci_lines, start=1):
+        tokens = _ci_command_tokens(line)
+        if tokens:
+            command_lines.append((lineno, tokens))
+
     for filename, step in sorted(TEST_INVENTORY_EXEMPT.items()):
+        block = _step_block(ci_lines, step) if step.strip() else None
         check(
-            bool(step.strip()) and f"- name: {step}\n" in ci_code,
-            f"TEST_INVENTORY_EXEMPT[{filename!r}] 必须注明覆盖它的现有 CI step 名"
-            f"作为豁免理由（当前值：{step!r}）",
+            block is not None and _step_covers_tests_dir(block),
+            f"TEST_INVENTORY_EXEMPT[{filename!r}] names an existing CI step "
+            f"that runs pytest over the tests directory (current value: {step!r})",
         )
-    for test_file in sorted((ROOT / "tests").glob("test_*.py")):
-        # 路径前不能是 / 或词字符：否则 packages/x/tests/<同名>.py 会被误当成
-        # 顶层 tests/<同名>.py 的覆盖证据（本仓确实存在同名文件）。
-        covered = re.search(
-            rf"(?<![\w./-])tests/{re.escape(test_file.name)}(?![\w.])", ci_code,
+
+    test_files = sorted((ROOT / "tests").glob("test_*.py"))
+    if not test_files:
+        # A missing or empty tests/ must not read as "nothing to cover": with a
+        # real git inventory the gate would otherwise pass vacuously.
+        check(
+            _checks.git_tracked_python_files(ROOT) is None,
+            "CI test inventory: tests/ contains test_*.py files "
+            "(an empty tests/ would pass the gate vacuously)",
+        )
+    for test_file in test_files:
+        covered = any(
+            _line_covers(tokens, test_file.name) for _, tokens in command_lines
         )
         check(
-            covered is not None or test_file.name in TEST_INVENTORY_EXEMPT,
-            f"{test_file.name} 必须被 CI 覆盖：在 ci.yml 中追加 "
-            f"python3 tests/{test_file.name}，或登记到 TEST_INVENTORY_EXEMPT "
-            "并以覆盖它的现有 step 名注明理由",
+            covered or test_file.name in TEST_INVENTORY_EXEMPT,
+            f"{test_file.name} is covered by ci.yml or TEST_INVENTORY_EXEMPT; "
+            f"to fix an uncovered file, add `python3 tests/{test_file.name}` or "
+            f"`python3 -m pytest tests/{test_file.name} -q` to a CI step, "
+            "or name the covering step in the exemption",
+        )
+
+    for lineno, tokens in command_lines:
+        name = _script_style_test(tokens)
+        if name is None:
+            continue
+        target = ROOT / "tests" / name
+        has_entry = target.is_file() and "if __name__" in target.read_text(
+            encoding="utf-8", errors="replace",
+        )
+        check(
+            has_entry,
+            f"ci.yml:{lineno} runs tests/{name} as a script, so the file needs "
+            f"an `if __name__` entry (a pytest-style module would run zero cases; "
+            f"use `python3 -m pytest tests/{name} -q` instead)",
         )
 
 
