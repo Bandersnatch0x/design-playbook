@@ -992,12 +992,15 @@ def validate_registry(banned: re.Pattern[str]) -> list[rules_registry.RuleEntry]
         entry.id for entry in registry_entries if entry.id.startswith("CRAFT-")
     )
     # Order semantics: the order line in rules.md is maintained by hand, and
-    # the tuple below must match it exactly — that is why the ids are spelled
-    # out here instead of derived from the registry. New entries usually
-    # append at the tail (CRAFT-12, registered 2026-12-03, sits last), but a
-    # batch may also be inserted next to its own family: the 2026-12-08 STATE
-    # batch was inserted right after STATE-04, so CRAFT-11 (registered
-    # 2026-10-10) and CRAFT-12 (registered 2026-12-03) end up after it. The
+    # the tuple below must match it exactly. The non-CRAFT ids and each CRAFT
+    # block's placement are written out here rather than derived wholesale
+    # from the registry — otherwise this check would be a tautology. (The
+    # CRAFT ids inside a block still come from the registry, so reordering
+    # within a block passes here; the craft-fixture checks catch it.) New
+    # entries usually append at the tail (CRAFT-12, registered 2026-12-03,
+    # sits last), but a batch may also be inserted next to its own family:
+    # the 2026-12-08 STATE batch was inserted right after STATE-04, so
+    # CRAFT-11 (registered 2026-10-10) and CRAFT-12 end up after it. The
     # order is not registration-date order.
     expected_registry_ids = tuple(
         list(_registry_craft_ids[:8])
