@@ -1,6 +1,6 @@
-"""The agent run-state rules (STATE-05…08) load, stay unique, and are indexed.
+"""The agent run-state rules (STATE-05…09) load, stay unique, and are indexed.
 
-One small guard for the 2026-12-08 batch: the registry must parse, ids stay
+One small guard for the 2026-12-08 and 2026-12-09 batches: the registry must parse, ids stay
 unique, the index order line matches the entries the parts carry, and every
 run-state entry carries the protocol fields a reviewer needs.
 """
@@ -20,7 +20,7 @@ import rules_registry  # noqa: E402
 
 REGISTRY_PATH = (PKG / "skills" / "design-playbook" / "references"
                  / "rules.md")
-RUN_STATE_IDS = ("STATE-05", "STATE-06", "STATE-07", "STATE-08")
+RUN_STATE_IDS = ("STATE-05", "STATE-06", "STATE-07", "STATE-08", "STATE-09")
 
 
 class AgentRunStateRulesTests(unittest.TestCase):
@@ -35,6 +35,28 @@ class AgentRunStateRulesTests(unittest.TestCase):
 
     def test_run_state_entries_exist(self) -> None:
         self.assertTrue(set(RUN_STATE_IDS) <= self.by_id.keys())
+
+    def test_i18n_entry_left_placeholder(self) -> None:
+        entry = self.by_id["I18N-01"]
+        self.assertEqual(entry.fields["provenance"], "benchmark-input-only")
+        self.assertEqual(entry.version, 2)
+        terms, problems = rules_registry.parse_threshold(entry.fields["threshold"])
+        self.assertEqual(problems, [])
+        self.assertEqual(terms["copy-expansion-max"].op, "=")
+        self.assertEqual(terms["copy-expansion-max"].value, 300.0)
+        self.assertEqual(terms["copy-expansion-max"].unit, "%")
+        self.assertEqual(terms["copy-expansion-long"].op, "=")
+        self.assertEqual(terms["copy-expansion-long"].value, 130.0)
+        self.assertEqual(terms["copy-expansion-long"].unit, "%")
+
+    def test_state09_names_the_streaming_gap(self) -> None:
+        entry = self.by_id["STATE-09"]
+        rendered = entry.fields["signals-rendered"].lower()
+        self.assertIn("live region", rendered)
+        self.assertIn("scroll", rendered)
+        self.assertIn("reduced motion", rendered)
+        refs = rules_registry._parse_refs(entry.fields["related"])
+        self.assertIn(("CRAFT-08", "2"), refs)
 
     def test_order_line_matches_the_loaded_entries(self) -> None:
         text = REGISTRY_PATH.read_text(encoding="utf-8")

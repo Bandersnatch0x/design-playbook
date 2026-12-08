@@ -15,7 +15,7 @@ Registry: `skills/design-playbook/references/rules.md`. Applicable rows evaluate
 | A11Y-01@1 | applicable | Fill has interactive elements (search, links) | clear | evidence/L6.1-a11y-tree.json (names/roles present); keyboard path verified in sweep | index.html:45 label/for, nav aria-label | none | - |
 | A11Y-02@2 | applicable | keyboard-focusable links/input | clear | evidence/L6.4-keyboard.json; focus moved to h2 on selection | index.html:9 focus-visible outline 3px | none | - |
 | RESP-01@1 | applicable | spec L6.4 declares 1440/768/390 | clear | evidence/L6.4-desktop-1440.png, L6.4-tablet-768.png, L6.4-mobile-390.png; no-overflow assertions | index.html:39 media query | none | - |
-| I18N-01@1 | not-applicable | single-language (zh-CN) document interface, no i18n field declared in contract (observable) | - | - | contract.json (no i18n field) | none | - |
+| I18N-01@2 | not-applicable | single-language (zh-CN) document interface, no i18n field declared in contract (observable) | - | - | contract.json (no i18n field) | none | - |
 | PERF-01@2 | not-applicable | no async operation declared; spec L5 loading = synchronous embedded data (observable) | - | - | index.html (no fetch) | none | - |
 | SEC-01@2 | not-applicable | no sensitive data or dangerous operation in scope; read-only page (observable) | - | - | spec.md L1 non-goals | none | - |
 | COPY-01@1 | applicable | surface has labeled controls (查找材料, 返回首篇) | clear | evidence/L6.1-a11y-tree.json (searchbox labeled) | index.html:45, 49 | none | - |
@@ -48,4 +48,5 @@ The block below completes the historical archive for entries registered after th
 | STATE-06@1 | blocked | 条目于 2026-12-08 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
 | STATE-07@1 | blocked | 条目于 2026-12-08 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
 | STATE-08@1 | blocked | 条目于 2026-12-08 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
+| STATE-09@1 | blocked | 条目于 2026-12-09 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |
 | CRAFT-11@1 | blocked | 条目于 2026-10-10 注册，晚于本 run 存档（2026-09-08）；未采集对应证据 | - | - | - | - | - |

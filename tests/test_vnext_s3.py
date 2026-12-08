@@ -378,7 +378,7 @@ class G8RunRegistryTests(unittest.TestCase):
 
     def test_missing_row_detected_under_full_tiers(self) -> None:
         broken = P2_CRAFT.replace(
-            "| I18N-01@1 | not-applicable | 单语控制台，无 i18n 声明（无 i18n.* 契约字段，L1 未声明多语言用户群） | - | - | - | 单语声明成立 | - |",
+            "| I18N-01@2 | not-applicable | 单语控制台，无 i18n 声明（无 i18n.* 契约字段，L1 未声明多语言用户群） | - | - | - | 单语声明成立 | - |",
             "")
         for tier in ("P2", "P3"):
             self.assertIn(
@@ -387,7 +387,7 @@ class G8RunRegistryTests(unittest.TestCase):
 
     def test_p1_subset_and_legacy_runs_stay_free(self) -> None:
         broken = P2_CRAFT.replace(
-            "| I18N-01@1 | not-applicable | 单语控制台，无 i18n 声明（无 i18n.* 契约字段，L1 未声明多语言用户群） | - | - | - | 单语声明成立 | - |",
+            "| I18N-01@2 | not-applicable | 单语控制台，无 i18n 声明（无 i18n.* 契约字段，L1 未声明多语言用户群） | - | - | - | 单语声明成立 | - |",
             "")
         self.assertEqual(_rules(check_g8_run(broken, self.entries, "P1")), set())
         self.assertEqual(
@@ -456,7 +456,7 @@ class G8RunRegistryTests(unittest.TestCase):
         from design_playbook.scripts._diagnostics import render_text
 
         broken = P2_CRAFT.replace(
-            "| I18N-01@1 | not-applicable | 单语控制台，无 i18n 声明（无 i18n.* 契约字段，L1 未声明多语言用户群） | - | - | - | 单语声明成立 | - |",
+            "| I18N-01@2 | not-applicable | 单语控制台，无 i18n 声明（无 i18n.* 契约字段，L1 未声明多语言用户群） | - | - | - | 单语声明成立 | - |",
             "")
         findings = check_g8_run(broken, self.entries, "P2")
         out = render_text(findings, [])
