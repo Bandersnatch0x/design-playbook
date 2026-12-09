@@ -42,6 +42,16 @@ dist-ssr
 .ruff_cache/
 .benchmarks/
 evidence/
+# 存档 run 的证据例外，仅保留 case-reader 严格校验和修复对所需文件。
+!/packages/design-playbook/showcase/case-reader/run/evidence/
+/packages/design-playbook/showcase/case-reader/run/evidence/*
+!/packages/design-playbook/showcase/case-reader/run/evidence/manifest.jsonl
+!/packages/design-playbook/showcase/case-reader/run/evidence/L6.1-a11y-tree.json
+!/packages/design-playbook/showcase/case-reader/run/evidence/L6.1-all-docs-walk.json
+!/packages/design-playbook/showcase/case-reader/run/evidence/L6.2-empty-search-v2.png
+!/packages/design-playbook/showcase/case-reader/run/evidence/L6.3-unknown-fragment.png
+!/packages/design-playbook/showcase/case-reader/run/evidence/L6.3-unknown-fragment-v2.png
+!/packages/design-playbook/showcase/case-reader/run/evidence/L6.4-desktop-1440.png
 # The Evidence runtime is source, not generated run evidence.
 !packages/design-playbook/mcp/evidence/
 !packages/design-playbook/tests/evidence/

@@ -5,7 +5,7 @@
 ```text
 criterion: L6.1
 required:  真实源文件对照自动检查；默认 / 所选材料截图与 a11y tree；所有材料逐项核验
-observed:  evidence/L6.1-a11y-tree.json 首篇材料全文字段在 a11y tree 中逐字核验；selfcheck.py 对 4 份内嵌文档做字节一致 + SHA-256 断言通过；Playwright 断言 4 份文档 textContent === 源文件解码文本、来源路径与 SHA-256 显示正确（a-spec/a-decision/a-review/b-confirm 全 True）；命令说明材料以摘录引用命令文档（run-status.md / run-handoff.md 存在性检查通过）
+observed:  evidence/L6.1-all-docs-walk.json 补充绑定 evidence/L6.1-a11y-tree.json（首篇材料全文字段在 a11y tree 中逐字核验）；selfcheck.py 对 4 份内嵌文档做字节一致 + SHA-256 断言通过；Playwright 断言 4 份文档 textContent === 源文件解码文本、来源路径与 SHA-256 显示正确（a-spec/a-decision/a-review/b-confirm 全 True）；命令说明材料以摘录引用命令文档（run-status.md / run-handoff.md 存在性检查通过）
 result:    pass
 ```
 
@@ -50,10 +50,12 @@ severity: S3
 track:    product
 confidence: high
 disposition: blocking
-evidence: evidence/L6.3-unknown-fragment-v2.png
+evidence: evidence/L6.3-unknown-fragment.png
+criteria: L6.3
 ```
 
 - closes: 初版 showError 使用 style.display='' 回退到 CSS 类 display:none，无效片段时错误视图不可见 -> recirculate -> fix (index.html error-view display='block') -> re-eval (L6.3 断言重跑全绿 + 重新捕获错误态截图) -> 0 blocking
+  repair-evidence: criterion=L6.3 before=evidence/L6.3-unknown-fragment.png after=evidence/L6.3-unknown-fragment-v2.png
 
 ```text
 issue:    L6.5 声明的「真实交付副本复跑」在本次 point-back 初版时点尚未执行（run-handoff 未运行）
@@ -99,6 +101,8 @@ Explicit unreviewed: prefers-reduced-motion 与打印样式未做交互级复验
 - 本次运行为 text-face 主导评审：断言基于 HTML/CSS 源码、a11y tree 文本与 Playwright DOM 断言；截图作为路径绑定证据保留，未做视觉判读。
 - 交互轨迹文件为 Playwright trace zip 格式，其内部帧未逐帧人工回放；结论依据同页 DOM 断言。
 - 断网断言以「零非 file:// 请求 + 源码无网络 API」承载，未做物理断网复测。
+- L6.3 的修复前截图 `L6.3-unknown-fragment.png` 与 L6.4 的桌面截图 `L6.4-desktop-1440.png` 字节完全相同（SHA-256 `fc5bc2c35cceeef438c280386a56a3fffb1b18d9acf7ca90402f5c200f3d6785`），按同一捕获复用记录，不声称为两张独立截图。
+- 本归档只跟踪台账绑定、L6.3 修复对及补充 a11y tree；note 中的搜索 / 历史 / 键盘轨迹、平板 / 手机截图和 static-handoff 交付副本仅为历史记录，未随仓库归档，本次也未复跑对应交互。
 - Pending user adjudication: 无（无 judgment-class S3）。
 
 ## Verdict

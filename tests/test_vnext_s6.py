@@ -319,6 +319,53 @@ class ShowcaseG8CoverageTests(unittest.TestCase):
         self.assertTrue(any("STATE-05" in item.message for item in findings))
 
 
+class ShowcaseStrictRunTests(unittest.TestCase):
+    """存档案例在默认严格模式下通过，并对绑定工件缺失保持失败关闭。"""
+
+    SHOWCASE_RUN = PKG / "showcase" / "case-reader" / "run"
+
+    def _validate_run(
+        self, run: Path, *, with_contract: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        command = [
+            sys.executable, str(PKG / "scripts" / "validate_run.py"),
+            str(run / "spec.md"), str(run / "point-back.md"),
+            "--run-root", str(run),
+            "--evidence-dir", str(run / "evidence"),
+        ]
+        if with_contract:
+            command += [
+                "--contract-project", str(self.SHOWCASE_RUN.parent),
+                "--contract-run", str(run),
+            ]
+        return subprocess.run(
+            command, cwd=ROOT, capture_output=True, text=True,
+            check=False, encoding="utf-8", errors="replace",
+        )
+
+    def test_case_reader_passes_default_strict_validation(self) -> None:
+        for with_contract in (False, True):
+            with self.subTest(with_contract=with_contract):
+                result = self._validate_run(
+                    self.SHOWCASE_RUN, with_contract=with_contract)
+                self.assertEqual(
+                    result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("RUN OK", result.stdout)
+
+    def test_missing_bound_artifact_fails_default_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "run"
+            shutil.copytree(self.SHOWCASE_RUN, run)
+            baseline = self._validate_run(run)
+            self.assertEqual(
+                baseline.returncode, 0, baseline.stdout + baseline.stderr)
+            artifact = run / "evidence" / "L6.1-all-docs-walk.json"
+            artifact.unlink()
+            result = self._validate_run(run)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(artifact.name, result.stdout + result.stderr)
+
+
 class DocLinkSelfCheckTests(unittest.TestCase):
     """The S6 cross-document link checker runs green and is wired in CI."""
 
