@@ -12,7 +12,7 @@ No reading-demo app in-repo (removed). Product surface is the installable packag
 external trial stopped at the Day-90 review.**
 Catalog submissions and recruitment are paused by explicit
 maintainer decision. Existing install paths remain available. New capability
-specs/tickets remain proposals unless an explicit ADR-0045 exception covers
+specs/tickets remain proposals until an explicit decision authorizes
 their exact scope. Internal dogfood does not satisfy external trial or adoption
 criteria. The 30-day checkpoint is approximately 2026-10-22; the original
 Day-90 review is approximately 2026-11-23. The Day-90 review was issued on
