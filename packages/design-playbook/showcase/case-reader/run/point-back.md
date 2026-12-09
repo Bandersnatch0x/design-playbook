@@ -100,6 +100,8 @@ Explicit unreviewed: prefers-reduced-motion 与打印样式未做交互级复验
 - 本评审为当前 agent 的声明驱动评审（plan.md 既定边界），不声称独立专家评审、设备实验室或外部用户试用。
 - 本次运行为 text-face 主导评审：断言基于 HTML/CSS 源码、a11y tree 文本与 Playwright DOM 断言；截图作为路径绑定证据保留，未做视觉判读。
 - 交互轨迹文件为 Playwright trace zip 格式，其内部帧未逐帧人工回放；结论依据同页 DOM 断言。
+- `L6.1-all-docs-walk.json` 归档时将轨迹内部的本机绝对路径改为仓库相对路径，其余轨迹内容与六个 JPEG 帧不变；manifest SHA-256 对应处理后的归档字节。
+- `L6.1-a11y-tree.json` 归档时将 CRLF 规范化为 LF，JSON 内容不变；manifest SHA-256 对应规范化后的归档字节。
 - 断网断言以「零非 file:// 请求 + 源码无网络 API」承载，未做物理断网复测。
 - L6.3 的修复前截图 `L6.3-unknown-fragment.png` 与 L6.4 的桌面截图 `L6.4-desktop-1440.png` 字节完全相同（SHA-256 `fc5bc2c35cceeef438c280386a56a3fffb1b18d9acf7ca90402f5c200f3d6785`），按同一捕获复用记录，不声称为两张独立截图。
 - 本归档只跟踪台账绑定、L6.3 修复对及补充 a11y tree；note 中的搜索 / 历史 / 键盘轨迹、平板 / 手机截图和 static-handoff 交付副本仅为历史记录，未随仓库归档，本次也未复跑对应交互。

@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -365,6 +366,48 @@ class ShowcaseStrictRunTests(unittest.TestCase):
                 digest = hashlib.sha256(
                     (evidence / entry["artifact"]).read_bytes()).hexdigest()
                 self.assertEqual(digest, entry["sha256"])
+
+    def test_walk_archive_is_portable_and_intact(self) -> None:
+        artifact = self.SHOWCASE_RUN / "evidence" / "L6.1-all-docs-walk.json"
+        with zipfile.ZipFile(artifact) as archive:
+            self.assertIsNone(archive.testzip())
+            names = archive.namelist()
+            frames = {name for name in names if name.endswith(".jpeg")}
+            self.assertEqual(len(frames), 6)
+            self.assertEqual(len(names), 9)
+            self.assertEqual(
+                set(names) - frames,
+                {"trace.trace", "trace.network", "trace.stacks"},
+            )
+            for name in names:
+                with self.subTest(member=name):
+                    data = archive.read(name)
+                    if name in frames:
+                        self.assertTrue(data.startswith(b"\xff\xd8"))
+                        self.assertTrue(data.endswith(b"\xff\xd9"))
+                        continue
+                    text = data.decode("utf-8")
+                    for marker in ("D:", "code_space", "file:///D"):
+                        self.assertFalse(
+                            marker in text,
+                            f"{name} contains host marker {marker!r}",
+                        )
+                    pending = tuple(
+                        json.loads(line) for line in text.splitlines()
+                        if line.strip()
+                    )
+                    while pending:
+                        value, *remaining = pending
+                        pending = tuple(remaining)
+                        if isinstance(value, dict):
+                            pending += tuple(value) + tuple(value.values())
+                        elif isinstance(value, list):
+                            pending += tuple(value)
+                        elif isinstance(value, str):
+                            self.assertNotRegex(
+                                value,
+                                r"(?i)[a-z]:[/\\]|[/\\](?:Users|home)[/\\]",
+                            )
 
     def test_missing_bound_artifact_fails_default_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
