@@ -13,6 +13,7 @@ S1-S5 suites); in-process for the pure gate functions.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import re
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -317,6 +319,108 @@ class ShowcaseG8CoverageTests(unittest.TestCase):
         findings = check_g8_run("\n".join(lines) + "\n", self.entries, self.tier)
         self.assertIn("G8.run_missing_row", _rules(findings))
         self.assertTrue(any("STATE-05" in item.message for item in findings))
+
+
+class ShowcaseStrictRunTests(unittest.TestCase):
+    """存档案例在默认严格模式下通过，并对绑定工件缺失保持失败关闭。"""
+
+    SHOWCASE_RUN = PKG / "showcase" / "case-reader" / "run"
+
+    def _validate_run(
+        self, run: Path, *, with_contract: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        command = [
+            sys.executable, str(PKG / "scripts" / "validate_run.py"),
+            str(run / "spec.md"), str(run / "point-back.md"),
+            "--run-root", str(run),
+            "--evidence-dir", str(run / "evidence"),
+        ]
+        if with_contract:
+            command += [
+                "--contract-project", str(self.SHOWCASE_RUN.parent),
+                "--contract-run", str(run),
+            ]
+        return subprocess.run(
+            command, cwd=ROOT, capture_output=True, text=True,
+            check=False, encoding="utf-8", errors="replace",
+        )
+
+    def test_case_reader_passes_default_strict_validation(self) -> None:
+        for with_contract in (False, True):
+            with self.subTest(with_contract=with_contract):
+                result = self._validate_run(
+                    self.SHOWCASE_RUN, with_contract=with_contract)
+                self.assertEqual(
+                    result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("RUN OK", result.stdout)
+
+    def test_manifest_hashes_match_committed_artifacts(self) -> None:
+        evidence = self.SHOWCASE_RUN / "evidence"
+        entries = [
+            json.loads(line)
+            for line in (evidence / "manifest.jsonl").read_text(
+                encoding="utf-8").splitlines()
+        ]
+        for entry in entries:
+            with self.subTest(artifact=entry["artifact"]):
+                digest = hashlib.sha256(
+                    (evidence / entry["artifact"]).read_bytes()).hexdigest()
+                self.assertEqual(digest, entry["sha256"])
+
+    def test_walk_archive_is_portable_and_intact(self) -> None:
+        artifact = self.SHOWCASE_RUN / "evidence" / "L6.1-all-docs-walk.json"
+        with zipfile.ZipFile(artifact) as archive:
+            self.assertIsNone(archive.testzip())
+            names = archive.namelist()
+            frames = {name for name in names if name.endswith(".jpeg")}
+            self.assertEqual(len(frames), 6)
+            self.assertEqual(len(names), 9)
+            self.assertEqual(
+                set(names) - frames,
+                {"trace.trace", "trace.network", "trace.stacks"},
+            )
+            for name in names:
+                with self.subTest(member=name):
+                    data = archive.read(name)
+                    if name in frames:
+                        self.assertTrue(data.startswith(b"\xff\xd8"))
+                        self.assertTrue(data.endswith(b"\xff\xd9"))
+                        continue
+                    text = data.decode("utf-8")
+                    for marker in ("D:", "code_space", "file:///D"):
+                        self.assertFalse(
+                            marker in text,
+                            f"{name} contains host marker {marker!r}",
+                        )
+                    pending = tuple(
+                        json.loads(line) for line in text.splitlines()
+                        if line.strip()
+                    )
+                    while pending:
+                        value, *remaining = pending
+                        pending = tuple(remaining)
+                        if isinstance(value, dict):
+                            pending += tuple(value) + tuple(value.values())
+                        elif isinstance(value, list):
+                            pending += tuple(value)
+                        elif isinstance(value, str):
+                            self.assertNotRegex(
+                                value,
+                                r"(?i)[a-z]:[/\\]|[/\\](?:Users|home)[/\\]",
+                            )
+
+    def test_missing_bound_artifact_fails_default_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "run"
+            shutil.copytree(self.SHOWCASE_RUN, run)
+            baseline = self._validate_run(run)
+            self.assertEqual(
+                baseline.returncode, 0, baseline.stdout + baseline.stderr)
+            artifact = run / "evidence" / "L6.1-all-docs-walk.json"
+            artifact.unlink()
+            result = self._validate_run(run)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(artifact.name, result.stdout + result.stderr)
 
 
 class DocLinkSelfCheckTests(unittest.TestCase):

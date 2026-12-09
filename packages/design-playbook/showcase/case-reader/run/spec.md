@@ -56,15 +56,20 @@
 ## L6 Acceptance criteria
 
 - Given 本仓案例及命令源文件，When 打开目录中每份材料，Then 页面原文与对应文件字节解码文本一致且显示正确的案例归属、源路径和 SHA-256；历史记录与命令说明不混淆。(path: P1)
-  - Required evidence: 真实源文件对照自动检查；默认 / 所选材料截图与 a11y tree；所有材料逐项核验。
+  - Required evidence: interaction_trace; state=ok; viewport=1440x900
+  - Note: 真实源文件对照自动检查；默认 / 所选材料截图与 a11y tree；所有材料逐项核验。walk 轨迹为主绑定，a11y tree 为补充证据。
 - Given 材料目录与当前正文，When 搜索匹配或不匹配词并清除，Then 目录准确过滤、无结果有恢复入口，正文内容不会被过滤隐式替换。(path: P2)
-  - Required evidence: 搜索交互自动检查；无结果截图；清除后结果恢复断言。
+  - Required evidence: screenshot; state=empty; viewport=1440x900
+  - Note: 搜索交互自动检查；无结果截图；清除后结果恢复断言。
 - Given 任一合法或非法片段 URL，When 直达、刷新、前进后退或从错误恢复，Then 所选文档与 URL 一致，未知标识不冒充有效材料且能恢复。(path: P3)
-  - Required evidence: 深链接 / 刷新 / 历史自动检查；错误状态截图和恢复交互。
+  - Required evidence: screenshot; state=error; viewport=1440x900
+  - Note: 深链接 / 刷新 / 历史自动检查；错误状态截图和恢复交互。
 - Given 1440、768、390 像素视口或仅用键盘，When 选择并阅读材料，Then 目录和正文可达、焦点明确、没有整页横向溢出，长原文可换行；禁用脚本时说明限制而不假装运行正常。(path: P4)
-  - Required evidence: 三视口截图与几何断言；Tab / Enter 和焦点检查；无脚本状态截图或 a11y tree。
+  - Required evidence: screenshot; state=ok; viewport=1440x900
+  - Note: 三视口截图与几何断言；Tab / Enter 和焦点检查；无脚本状态截图或 a11y tree。
 - Given 断网且原文含 HTML 标记，When 在阅读器和静态交付副本中阅读，Then 内嵌材料可访问、不发起外部请求、不执行原文，不需要原项目服务器。(path: P1)
-  - Required evidence: 断网、原文 textContent 与无脚本注入检查；真实交付副本复跑。
+  - Required evidence: automated_check
+  - Note: 断网、原文 textContent 与无脚本注入检查；真实交付副本复跑。
 
 ## Confirmation batch
 
