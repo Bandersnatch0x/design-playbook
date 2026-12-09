@@ -70,6 +70,8 @@ class RegistryTests(unittest.TestCase):
                "STATE-04",
                # 2026-12-08 batch: agent run-state vocabulary.
                "STATE-05", "STATE-06", "STATE-07", "STATE-08",
+               # 2026-12-09 batch: streaming announcement cadence.
+               "STATE-09",
                "CRAFT-11", "CRAFT-12"],
         )
         self.assertEqual(
@@ -82,9 +84,8 @@ class RegistryTests(unittest.TestCase):
             entry_id for entry_id, entry in by_id.items()
             if entry.provenance == "placeholder"
         }
-        # PERF-01 and SEC-01 left placeholder status at v2, when the first
-        # gained its threshold and the second its full statement.
-        self.assertEqual(placeholders, {"I18N-01"})
+        # PERF-01、SEC-01 在 v2 离开 placeholder；I18N-01 在 v2 补入真实信号后离开。
+        self.assertEqual(placeholders, set())
         for entry_id in placeholders:
             for key in rules_registry.APPLICABILITY_KEYS:
                 self.assertTrue(

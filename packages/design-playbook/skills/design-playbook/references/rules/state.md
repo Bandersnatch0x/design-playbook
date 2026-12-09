@@ -240,3 +240,33 @@ fix: resolve the run into one of completed / cancelled / failed, list the steps 
 related: STATE-03@2, STATE-07@1
 history: 1 | 2026-12-08 | docs | initial registration, benchmark-informed run-state entry in first-party wording; scope is terminal-state classification and the unfinished list
 ```
+
+## STATE-09 — Streaming announcement cadence
+
+```yaml
+id: STATE-09
+version: 1
+title: Streaming announcement cadence
+statement: A content region that changes incrementally is not itself a live region; one pre-existing status region announces completion once, and may announce only completion for a long reply; reduced-motion preference stops automatic scroll-follow and replaces looping indicators with a static state (observable); repeated announcements and forced movement make it harder to follow the reply and can cause discomfort (user impact).
+capability-domain: D4
+executes-in: D4:cross-cutting
+authority: usability-heuristic
+applicability-applicable: run has Fill output and the surface renders content that changes incrementally while the user watches (streamed reply, token-by-token output, auto-following log)
+applicability-not-applicable: no incrementally-changing content region in the audited scope (observable reason required)
+applicability-blocked: the announcement behavior or the scroll-follow behavior cannot be captured with the available evidence surface
+check-type: protocol-check
+check-inputs: rendered capture during generation; the a11y tree at start, mid-generation and completion; the scroll container's follow behavior with and without the reduced-motion preference; source binding of the live region
+signals-rendered: the changing content region itself carries a live region and updates with every increment; no announcement occurs at completion; the status region is absent before generation and inserted only at completion; scrolling still follows automatically with reduced motion enabled; a looping indicator still moves with reduced motion enabled
+signals-source: the live region is bound to a node updated with every increment; scroll-follow has no condition that the user is at the bottom; the reduced-motion branch does not disable scroll-follow
+evidence-layers: rendered>=1, source>=1, interaction>=1
+evidence-method: runtime-observation
+severity-default: S2 / fact
+exceptions: one-time output that does not change incrementally; a user who explicitly paused automatic follow
+false-positives: the content region is not a live region and a pre-existing status region is written only at phase changes; a message list that only appends new messages uses additions semantics
+owner: craft -> R4
+provenance: benchmark-input-only
+status: advisory
+fix: move announcements from the content region to a pre-existing status region and announce only phase changes and completion; follow scrolling only while the user is at the bottom, stop automatic follow with reduced motion enabled, and replace looping indicators with a static state
+related: CRAFT-08@2, STATE-04@1
+history: 1 | 2026-12-09 | docs | initial registration, benchmark-informed streaming-announcement entry in first-party wording; scope is announcement cadence and scroll-follow, distinct from CRAFT-08's motion existence and duration
+```

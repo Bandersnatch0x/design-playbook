@@ -14,7 +14,7 @@ Registry: `skills/design-playbook/references/rules.md`, full catalog (P3 run: �
 | CRAFT-08@2 | not-applicable | 本 run 表面无动效（进度反馈用条目级进度文字与 busy 态，未引入动画） | - | - | - | 无动效面可查 | - |
 | A11Y-01@1 | applicable | - | clear | 状态区条目与结果入口均有可访问名称与 role；toast 沿用 r2 修复（role=alert + 可读名） | a11y 走查证据 evidence/L6.2-return-trace.json | 无已声明豁免 | - |
 | RESP-01@1 | applicable | - | clear | 声明视口 1280x800 下主路径与状态区跨页路径可用 | 响应式行为符合声明视口组 | 契约仅声明桌面视口 | - |
-| I18N-01@1 | not-applicable | 单语控制台，无 i18n 声明（无 i18n.* 契约字段，L1 未声明多语言用户群） | - | - | - | 单语声明成立 | - |
+| I18N-01@2 | not-applicable | 单语控制台，无 i18n 声明（无 i18n.* 契约字段，L1 未声明多语言用户群） | - | - | - | 单语声明成立 | - |
 | PERF-01@2 | applicable | - | clear | 长导出有持续进度感（30s 窗口 5 次采样，条目级进度持续更新） | evidence/L6.1-status-trace.json 进度采样序列 | 反馈相称性未承诺耗时阈值（契约无阈值声明） | - |
 | SEC-01@2 | not-applicable | 声明范围无敏感操作新增（导出非敏感数据；隐藏敏感列由 column_scope 假设排除） | - | - | - | 无敏感面可查 | - |
 | COPY-01@1 | blocked | 条目 2026-08-28 注册，晚于本 run 存档（2026-08-14）；主动语态与动作命名一致性审查所需的全流程文案清单未采集 | - | - | - | - | - |
@@ -41,3 +41,4 @@ Registry: `skills/design-playbook/references/rules.md`, full catalog (P3 run: �
 | STATE-06@1 | blocked | 条目 2026-12-08 注册，晚于本 run 存档；审批面的动作、对象、可逆性、代价与响应分支未采集 | - | - | - | - | - |
 | STATE-07@1 | blocked | 条目 2026-12-08 注册，晚于本 run 存档；暂停原因、恢复后果与恢复后步骤连续性未采集 | - | - | - | - | - |
 | STATE-08@1 | blocked | 条目 2026-12-08 注册，晚于本 run 存档；终态分类、已完成与未完成步骤及下一责任人未采集 | - | - | - | - | - |
+| STATE-09@1 | blocked | 条目 2026-12-09 注册，晚于本 run 存档；生成期播报节奏与跟随滚动未采集 | - | - | - | - | - |

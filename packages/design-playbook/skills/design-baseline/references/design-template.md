@@ -42,6 +42,8 @@ colors:
 - Inputs: <shape, focus, validation, touch target>
 - Domain components: <project-specific components>
 
+Each entry may include `props: <name>:<type>=<default>` and `allowed: <value list>` so agents can identify props, types, defaults, and valid values. These remain draft guidance and do not form a structural contract.
+
 ## Layout Principles
 
 - Container and grid: <width, columns, alignment>
@@ -66,6 +68,13 @@ colors:
   sha256: `<64-lowercase-hex-digest>`
   captures: <tokens, theme, layout, and components>
   confidence: <high|medium|low>
+
+## Agent-Only Guidance
+
+- [agent] <a point agents repeatedly misread: which variant to choose, which prop value is legal, what to do when a component is absent>
+- [agent] <an exact token name or value an agent must reuse instead of inventing>
+
+This section is not rendered for human readers. It gives Fill and ui-picker context only. It does not change the four `verify` checks: path containment, baseline hash, source freshness, and provenance.
 
 ## Known Gaps & Exceptions
 

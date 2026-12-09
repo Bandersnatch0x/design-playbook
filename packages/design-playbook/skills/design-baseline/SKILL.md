@@ -108,6 +108,8 @@ Immediately before Fill (and any time a consumer needs a binding), call `verify(
 
 Downstream may only consume this verified result, not a hand-edited confirm file and not a draft.
 
+Rationale: Source freshness remains a hard check because, in a single external product and sample, 56 of 95 agent code defects fell outside existing function-level categories. The two largest categories were no single source of truth and incomplete change propagation, with 20 defects each. 1,238 tests caught only 6 defects. This is C-level evidence. It explains why the source freshness check remains hard, but it does not define a threshold or gate and cannot be generalized to defect rates in other projects.
+
 **Done when:** `verify` returns without error. The decision report can cite `design-baseline: <path> sha256:<digest>` or `waived:<reason>`.
 
 ### 5. Bind downstream consumers

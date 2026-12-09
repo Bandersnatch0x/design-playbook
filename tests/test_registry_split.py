@@ -67,7 +67,7 @@ def _write_index(root: Path, parts: dict[str, str], order: list[str],
 class RealLayoutTests(unittest.TestCase):
     def test_shipped_index_loads_every_entry_in_declared_order(self) -> None:
         entries = rules_registry.load_registry(REGISTRY_PATH)
-        self.assertEqual(len(entries), 35)
+        self.assertEqual(len(entries), 36)
         self.assertEqual(entries[0].id, "CRAFT-01")
         self.assertEqual(entries[-1].id, "CRAFT-12")
         self.assertGreaterEqual(
@@ -382,7 +382,7 @@ class ConsumerFailureTests(unittest.TestCase):
 
     def test_g8_p3_empty_audit_reports_every_missing_row(self) -> None:
         entries, _ = g8.load_registry()
-        self.assertEqual(len(g8.check_g8_run("", entries, "P3")), 35)
+        self.assertEqual(len(g8.check_g8_run("", entries, "P3")), 36)
 
     def test_new_template_rule_cannot_disappear_from_full_audit(self) -> None:
         entries, _ = g8.load_registry()

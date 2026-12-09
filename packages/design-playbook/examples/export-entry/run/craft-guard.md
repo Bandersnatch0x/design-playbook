@@ -14,7 +14,7 @@ Registry: `skills/design-playbook/references/rules.md`, full catalog (P2 run). S
 | CRAFT-08@2 | not-applicable | 本 run 表面无动效（导出反馈用状态文字与 busy 态，未引入动画） | - | - | - | 无动效面可查 | - |
 | A11Y-01@1 | applicable | - | hit | 超限 toast 节点无可访问名称与 role | toast 组件未绑定 role=alert 与名称 | 无已声明豁免 | toast 增加 role=alert 与可读名称（含超限数值）；组件语义入 components 声明 |
 | RESP-01@1 | applicable | - | clear | 声明视口 1280x800 下主路径可用 | 响应式行为符合声明视口组 | 契约仅声明桌面视口 | - |
-| I18N-01@1 | not-applicable | 单语控制台，无 i18n 声明（无 i18n.* 契约字段，L1 未声明多语言用户群） | - | - | - | 单语声明成立 | - |
+| I18N-01@2 | not-applicable | 单语控制台，无 i18n 声明（无 i18n.* 契约字段，L1 未声明多语言用户群） | - | - | - | 单语声明成立 | - |
 | PERF-01@2 | blocked | 性能感知需运行时度量，本 run provider 缺度量面（measurement 层不可采） | - | 导出等待仅观察到 busy 态 | 度量面缺席，无法判定反馈与耗时的相称性 | 无法在不承诺阈值的情况下检查例外 | 补采运行时度量后重评；缺口的证据语义见 point-back 覆盖声明 |
 | SEC-01@2 | not-applicable | 声明范围无敏感操作新增（导出非敏感数据；隐藏敏感列由 column_scope 假设排除） | - | - | - | 无敏感面可查 | - |
 | COPY-01@1 | blocked | 条目 2026-08-28 注册，晚于本 run 存档（2026-08-14）；主动语态与动作命名一致性审查所需的全流程文案清单未采集 | - | - | - | - | - |
@@ -41,3 +41,4 @@ Registry: `skills/design-playbook/references/rules.md`, full catalog (P2 run). S
 | STATE-06@1 | blocked | 条目 2026-12-08 注册，晚于本 run 存档；审批面的动作、对象、可逆性、代价与响应分支未采集 | - | - | - | - | - |
 | STATE-07@1 | blocked | 条目 2026-12-08 注册，晚于本 run 存档；暂停原因、恢复后果与恢复后步骤连续性未采集 | - | - | - | - | - |
 | STATE-08@1 | blocked | 条目 2026-12-08 注册，晚于本 run 存档；终态分类、已完成与未完成步骤及下一责任人未采集 | - | - | - | - | - |
+| STATE-09@1 | blocked | 条目 2026-12-09 注册，晚于本 run 存档；生成期播报节奏与跟随滚动未采集 | - | - | - | - | - |
