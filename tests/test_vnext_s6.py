@@ -13,6 +13,7 @@ S1-S5 suites); in-process for the pure gate functions.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import re
@@ -351,6 +352,19 @@ class ShowcaseStrictRunTests(unittest.TestCase):
                 self.assertEqual(
                     result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("RUN OK", result.stdout)
+
+    def test_manifest_hashes_match_committed_artifacts(self) -> None:
+        evidence = self.SHOWCASE_RUN / "evidence"
+        entries = [
+            json.loads(line)
+            for line in (evidence / "manifest.jsonl").read_text(
+                encoding="utf-8").splitlines()
+        ]
+        for entry in entries:
+            with self.subTest(artifact=entry["artifact"]):
+                digest = hashlib.sha256(
+                    (evidence / entry["artifact"]).read_bytes()).hexdigest()
+                self.assertEqual(digest, entry["sha256"])
 
     def test_missing_bound_artifact_fails_default_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
