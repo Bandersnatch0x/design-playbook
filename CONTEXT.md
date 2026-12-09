@@ -8,14 +8,16 @@ Domain glossary and product facts for agents. Updated by `/grill-with-docs` / `/
 
 No reading-demo app in-repo (removed). Product surface is the installable package only.
 
-**Current operating stage (2026-09-26): self-use and maintenance with bounded
-exceptions.** Catalog submissions and recruitment are paused by explicit
+**Current operating stage (2026-12-09): self-use and maintenance,
+external trial stopped at the Day-90 review.**
+Catalog submissions and recruitment are paused by explicit
 maintainer decision. Existing install paths remain available. New capability
 specs/tickets remain proposals unless an explicit ADR-0045 exception covers
 their exact scope. Internal dogfood does not satisfy external trial or adoption
 criteria. The 30-day checkpoint is approximately 2026-10-22; the original
-Day-90 review is approximately 2026-11-23. Neither date automatically resumes
-activity.
+Day-90 review is approximately 2026-11-23. The Day-90 review was issued on
+2026-12-09 with a stop verdict; the gate is no longer a standing freeze, and
+resuming the external trial still requires an explicit decision.
 
 [ADR-0045](docs/adr/0045-external-evidence-spend-gate.md) carries the spend gate
 plus a growing set of bounded, dated self-use exceptions. The ADR is the only

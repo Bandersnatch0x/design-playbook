@@ -120,6 +120,7 @@ Criterion 有 Manifest 绑定的 Artifact。Greenfield、营销站生成、原�
 
 ADR-0044 的 30 天检查点约为 2026-10-22，原 Day-90 复议约为 2026-11-23。
 这是复议时点而非交付承诺；无外部证据可以得到停止结论，任何恢复仍需明确裁决。
+Day-90 复议已于 2026-12-09 出具 stop 结论（见 [ADR-0045](adr/0045-external-evidence-spend-gate.md)）。
 
 ## 非目标与变更规则
 

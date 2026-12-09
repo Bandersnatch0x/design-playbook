@@ -9,6 +9,8 @@ run one.
 > collection is deferred. No new participant has been recruited under this
 > remediated protocol. The companion rehearsal remains `TRIAL_NOT_RUN`;
 > it is readiness evidence only, never participant evidence.
+> The Day-90 review ruled stop (ADR-0045); this protocol stays as the record of what a
+> future authorized trial would require.
 
 Companion deterministic rehearsal:
 `packages/design-playbook/tests/run_console/test_read_only_trial.py`.
