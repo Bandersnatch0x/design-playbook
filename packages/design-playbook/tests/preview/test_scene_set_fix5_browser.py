@@ -104,7 +104,7 @@ def test_confirm_destroys_the_frame_before_the_post() -> None:
             "  }, true);"
             "}"
         )
-        with page.expect_response(lambda r: r.url.endswith("/decide")):
+        with page.expect_navigation(url="**/decide", wait_until="load"):
             page.click("#dpb-btn-approve")
         observed["framesAtSubmit"] = page.evaluate(
             "() => sessionStorage.getItem('dpbSubmitFrames')"
