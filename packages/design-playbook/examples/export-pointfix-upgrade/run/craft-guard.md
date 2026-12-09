@@ -41,3 +41,4 @@ Registry: `skills/design-playbook/references/rules.md`. Seven-column rows; after
 | STATE-06@1 | blocked | 条目 2026-12-08 注册，晚于本 run 存档；审批面的动作、对象、可逆性、代价与响应分支未采集 | - | - | - | - | - |
 | STATE-07@1 | blocked | 条目 2026-12-08 注册，晚于本 run 存档；暂停原因、恢复后果与恢复后步骤连续性未采集 | - | - | - | - | - |
 | STATE-08@1 | blocked | 条目 2026-12-08 注册，晚于本 run 存档；终态分类、已完成与未完成步骤及下一责任人未采集 | - | - | - | - | - |
+| STATE-09@1 | blocked | 条目 2026-12-09 注册，晚于本 run 存档；生成期播报节奏与跟随滚动未采集 | - | - | - | - | - |
