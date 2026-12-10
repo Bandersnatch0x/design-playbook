@@ -1,4 +1,4 @@
-<!-- generated-by design-playbook v0.25.9 -->
+<!-- generated-by design-playbook v0.25.10 -->
 # design-playbook for Codex
 
 ## Install (path of record)
