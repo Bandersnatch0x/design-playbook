@@ -631,11 +631,11 @@ block and refuses the tag when it is missing, malformed, or names another tag.
 
 ```release-authorization
 {
-  "tag": "v0.25.9",
+  "tag": "v0.25.10",
   "decision": "approved",
   "authority": "maintainer",
-  "reason": "Patch release by the maintainer's 2026-11-11 decision to publish the smallest increment from v0.25.8. It restores the pre-v0.25.8 conditional scope of the G6 evidence gate when no explicit evidence authority is given, while complete acceptance stays fail-closed through the required-evidence gate; it also canonicalizes the leading criterion token to L6.<n> across ledger syntax, repair evidence, point-back projection, and owner publication, prefixes manifest references exactly once, and corrects the authority diagnostics. No command, skill, or MCP server is added or removed. Public catalog submission remains paused.",
-  "contentSha256": "762e1cc9137ff24c40987a699edf11cf3abc9b917dc569fb37e62436c5821574"
+  "reason": "Patch release by the maintainer's 2026-12-10 decision to publish v0.25.10, after an explicit choice of this version number over a minor bump. It carries 32 commits that landed on main after v0.25.9 without a release, which left main's installable inventory ahead of the published one in breach of ADR-0015; this release is the catch-up that makes them agree again, and it does not claim those commits were previously shipped. Content: six rule-registry entries (STATE-05..09 run states, CRAFT-12 template-default signals), SEC-01 v3 caller-boundary signals, I18N-01 v2, the multi-scene Preview collection review authorized separately by ADR-0051, the workbench operator workspace with seven state-integrity fixes, a governance requirement that a machine-enforced rule record perturbation and stability, CI gates for orphaned and deselected tests, and documentation corrections. No command, skill, or MCP server is added or removed. Known limits carried forward: ADR-0051's macOS browser leg, real screen reader, real network loss, real keyboard journeys, and WSL/Linux remain unverified. Public catalog submission remains paused.",
+  "contentSha256": "beff7eecb0ca8196ade4e7778ce9a9f5ce9e79349449114e7a3dbf7643dbe470"
 }
 ```
 
