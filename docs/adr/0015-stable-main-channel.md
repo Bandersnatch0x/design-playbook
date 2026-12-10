@@ -1,5 +1,11 @@
 # 0015 — Stable main channel
 
+## Status
+
+Accepted (2026-08-04). In force: `main` remains the public stable distribution
+channel, and the release transaction described below is the only way a release
+reaches it.
+
 `main` is the **public stable distribution channel**: its installable inventory (version, skills, commands, MCP servers, docs) always equals the latest formal release. Unreleased capability stays on feature/release branches until the release gate passes; a **release transaction** promotes one identical release commit to `main`, the semver tag, and the public registries together. Before promotion, `main` remains the previous release.
 
 ## Why

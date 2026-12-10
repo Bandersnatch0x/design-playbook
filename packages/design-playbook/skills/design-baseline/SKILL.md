@@ -12,7 +12,7 @@ Establish one project-owned visual authority before UI decisions or Fill. Treat 
 | This skill owns | Does not own |
 | --- | --- |
 | Discovering and structurally validating project `DESIGN.md` | Functional success criteria (`spec` L1–L6) |
-| Extracting a draft from first-party frontend source | Third-party reference Keep, Change, and Do not copy (`reference-intake`) |
+| Extracting a draft from first-party frontend source, following [`references/extraction-guidance.md`](references/extraction-guidance.md) | Third-party reference Keep, Change, and Do not copy (`reference-intake`) |
 | Source hashes, observed and inferred labels, confidence, unresolved gaps | Component and template selection (`ui-picker`) |
 | Confirmation before a durable baseline write | Pass or Fail verdict (`ui-evaluator`) |
 

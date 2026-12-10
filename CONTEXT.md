@@ -20,17 +20,19 @@ Day-90 review is approximately 2026-11-23. The Day-90 review was issued on
 resuming the external trial still requires an explicit decision.
 
 [ADR-0045](docs/adr/0045-external-evidence-spend-gate.md) carries the spend gate
-plus a growing set of bounded, dated self-use exceptions. The ADR is the only
+plus the bounded, dated self-use exceptions recorded there. The ADR is the only
 authority for that list; this file does not restate a count, because the number
 changes whenever an exception is added and a stale count here would read as
-authority it does not have. Two of them are worth naming for orientation: the
+authority it does not have. Three of them are worth naming for orientation: the
 read-only frontend scope report, the single-maintainer, loopback-only local
 asset workbench authorized on 2026-09-26, and the bounded Preview
 visual-editing capability recorded in
 [ADR-0047](docs/adr/0047-preview-visual-editing-capability.md) on 2026-10-09
 (multiplayer collaboration stays excluded). The staged UI-runtime migration is recorded in
-[ADR-0048](docs/adr/0048-staged-ui-runtime-migration.md), which opens only its
-specification stage; each later stage needs its own dated amendment. The workbench exception authorizes
+[ADR-0048](docs/adr/0048-staged-ui-runtime-migration.md), which opened its
+specification stage (Stage S) and its Preview control-shell stage (Stage P,
+2026-10-13); Stage R and Stage W remain unopened and each later stage needs its
+own dated amendment. The workbench exception authorizes
 implementation and local validation only within its recorded authority and
 distribution boundary; it does not claim that the workbench exists, passes
 acceptance, or has been released. No exception reopens catalog submission,
