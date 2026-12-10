@@ -17,7 +17,7 @@ Registry: `skills/design-playbook/references/rules.md`. Applicable rows evaluate
 | RESP-01@1 | applicable | spec L6.4 declares 1440/768/390 | clear | evidence/L6.4-desktop-1440.png, L6.4-tablet-768.png, L6.4-mobile-390.png; no-overflow assertions | index.html:39 media query | none | - |
 | I18N-01@2 | not-applicable | single-language (zh-CN) document interface, no i18n field declared in contract (observable) | - | - | contract.json (no i18n field) | none | - |
 | PERF-01@2 | not-applicable | no async operation declared; spec L5 loading = synchronous embedded data (observable) | - | - | index.html (no fetch) | none | - |
-| SEC-01@2 | not-applicable | no sensitive data or dangerous operation in scope; read-only page (observable) | - | - | spec.md L1 non-goals | none | - |
+| SEC-01@3 | not-applicable | no sensitive data or dangerous operation in scope; read-only page (observable) | - | - | spec.md L1 non-goals | none | - |
 | COPY-01@1 | applicable | surface has labeled controls (查找材料, 返回首篇) | clear | evidence/L6.1-a11y-tree.json (searchbox labeled) | index.html:45, 49 | none | - |
 | COPY-02@1 | applicable | surface names objects users act on (材料, 案例) | clear | evidence/L6.1-a11y-tree.json | index.html header/footer copy | none | - |
 | COPY-03@2 | applicable | error state rendered (invalid fragment) | clear | evidence/L6.3-unknown-fragment-v2.png (error message + recovery link) | index.html:49 error copy | none | - |

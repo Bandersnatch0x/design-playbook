@@ -670,3 +670,30 @@ Preview schema 或任何 MCP 工具；不做审批组件库；不改 STATE-01…
 
 非目标：不改 CRAFT-08 的语义与版本；不改 STATE-01…08；不改 runtime、Console、Preview schema 或任何 MCP 工具；不引入外部协议名或其术语原文；不为规则新增自动检测脚本；不触碰 T-171 冻结字节、发布流程与 Workbench 迁移边界。
 本例外不整体解除本 ADR 的支出闸门；授权不等于实现或验收通过，交付仍需完整仓库门禁与两轴评审。
+
+## Day-90 review (2026-12-09, ruling issued 16 days after the nominal date)
+
+The Day-90 review required by Decision 3 is recorded here. Verdict: **stop**.
+
+The exported-evidence set is empty: no trial-export subtree exists, no
+authorized participant has been recruited under the remediated protocol since
+the single recorded miss, and `G-RO-TRIAL-PASS` remains NOT SATISFIED. Every
+item of the roadmap acceptance floor stands at zero measured, not at a partial
+sample. Decision 3 names this outcome explicitly: an empty exported-evidence set
+at Day-90 is a valid stop result.
+
+What stops: the external-acceptance direction — Console promotion, Role
+attestation unlock, public beta, catalog submission, and recruitment — and new
+capability proposals justified by awaiting external evidence. Empty evidence is
+a conclusion, not a pending item.
+
+What continues: the three lanes of Decision 2, bug fixes, security-gate repairs,
+release transactions of shipped capability, and maintainer self-use.
+
+What changes: the gate is no longer in force as a standing freeze. Further
+capability work goes through normal decision discipline, as the Consequences
+section already states — lifting the gate re-opens the lane, it does not
+pre-approve anything. The twenty-one dated exceptions recorded above stay as
+history; they are not renewed by this section.
+
+Evidence for this ruling: `.agents/research/ui-ai-radar/2026-12-09-day-90-review.md`.
