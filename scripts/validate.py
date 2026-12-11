@@ -552,22 +552,33 @@ def validate_command_frontmatter() -> None:
         check(bool(meta.get("description")), f"{cmd.name} has description frontmatter")
 
 
+# 只登记当前事实声明；历史 ADR、发布记录与已有独立门禁的 README 徽章不在此列。
+RELEASE_BASELINE_DOCUMENTS = ("CONTEXT.md", "docs/roadmap.md")
+RELEASE_BASELINE_CLAIM = re.compile(
+    r"Current repository release baseline|本地可核验的正式发布基线", re.IGNORECASE)
 RELEASE_BASELINE = re.compile(
-    r"Current repository release baseline: `v([0-9]+\.[0-9]+\.[0-9]+)`")
+    r"(?:Current repository release baseline:|本地可核验的正式发布基线为) "
+    r"`v([0-9]+\.[0-9]+\.[0-9]+)`")
 
 
-def context_release_baseline() -> str | None:
-    """The version CONTEXT.md names as the current release baseline."""
-    context = ROOT / "CONTEXT.md"
-    if not context.is_file():
-        return None
-    match = RELEASE_BASELINE.search(context.read_text(encoding="utf-8"))
-    return match.group(1) if match else None
+def release_baselines(text: str) -> list[str]:
+    """提取每处当前基线声明；缺失或任一疑似声明无法解析时拒绝放行。"""
+    claims = list(RELEASE_BASELINE_CLAIM.finditer(text))
+    if not claims:
+        raise ValueError("missing declaration")
+    baselines = []
+    for claim in claims:
+        match = RELEASE_BASELINE.match(text, claim.start())
+        if match is None:
+            line = text[claim.start():].splitlines()[0]
+            raise ValueError(f"unparseable declaration: {line!r}")
+        baselines.append(match.group(1))
+    return baselines
 
 
 def validate_release_identity(pj: dict) -> None:
     print("== Release identity (ADR-0015): version vs command inventory "
-          "and CONTEXT baseline ==")
+          "and declared release baselines ==")
     version_text = pj.get("version", "")
     shipped_commands = frozenset(p.stem for p in (PKG / "commands").glob("*.md"))
     expected = _checks.expected_commands(version_text)
@@ -583,23 +594,27 @@ def validate_release_identity(pj: dict) -> None:
             f"version {version_text} has no declared command inventory "
             f"(ADR-0015); add an entry to COMMAND_INVENTORY in scripts/_checks.py",
         )
-    # CONTEXT.md states the repository's release baseline as a current fact.
-    # It must name the version the manifests ship and have a release record;
-    # otherwise the document points at a boundary that no longer exists.
-    baseline = context_release_baseline()
-    check(baseline is not None,
-          "CONTEXT.md declares a release baseline "
-          "('Current repository release baseline: `vX.Y.Z`')")
-    if baseline is not None:
-        check(
-            baseline == version_text,
-            f"CONTEXT.md release baseline matches plugin.json version "
-            f"(context=v{baseline}, plugin=v{version_text})",
-        )
-        check(
-            (ROOT / "docs" / "releases" / f"v{baseline}.md").is_file(),
-            f"docs/releases/v{baseline}.md exists for the declared baseline",
-        )
+    for relative in RELEASE_BASELINE_DOCUMENTS:
+        document = ROOT / relative
+        try:
+            baselines = release_baselines(document.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            check(False, f"{relative} declares a release baseline "
+                         f"(expected=v{version_text}; {exc})")
+            continue
+        check(True, f"{relative} declares a release baseline")
+        for baseline in baselines:
+            check(
+                baseline == version_text,
+                f"{relative} release baseline matches plugin.json version "
+                f"(actual=v{baseline}, expected=v{version_text})",
+            )
+            record = f"docs/releases/v{baseline}.md"
+            check(
+                (ROOT / record).is_file(),
+                f"{relative}: {record} exists for the declared baseline "
+                f"(actual=v{baseline}, expected=v{version_text})",
+            )
 
 
 def validate_capability_claims() -> None:

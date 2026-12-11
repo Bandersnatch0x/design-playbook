@@ -80,8 +80,9 @@ class ValidateGateTests(unittest.TestCase):
         shutil.copy2(ROOT / "README-zh.md", self.root / "README-zh.md")
         shutil.copy2(ROOT / "AGENTS.md", self.root / "AGENTS.md")
         shutil.copy2(ROOT / "CONTEXT.md", self.root / "CONTEXT.md")
-        # The release-identity gate reads CONTEXT.md's declared baseline and
-        # requires the matching release record to exist.
+        # 发布身份门禁校验当前声明基线的共享文档及对应发布记录。
+        (self.root / "docs").mkdir()
+        shutil.copy2(ROOT / "docs" / "roadmap.md", self.root / "docs" / "roadmap.md")
         self.version = json.loads(
             (self.root / "packages" / "design-playbook" / ".claude-plugin"
              / "plugin.json").read_text(encoding="utf-8"))["version"]
@@ -250,19 +251,78 @@ class ValidateGateTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
             f"CONTEXT.md release baseline matches plugin.json version "
-            f"(context=v0.0.1, plugin=v{self.version})", result.stdout)
+            f"(actual=v0.0.1, expected=v{self.version})", result.stdout)
+        self.rewrite_release_baseline(self.version)
+        restored = self.validate()
+        self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
 
-    def test_release_baseline_without_a_release_record_fails(self) -> None:
-        # Version agrees with the manifest; the record the document links to
-        # is the thing missing, so this isolates the second half of the check.
-        (self.root / "docs" / "releases" / f"v{self.version}.md").unlink()
+    def test_roadmap_release_baseline_drift_fails_then_restores(self) -> None:
+        roadmap = self.root / "docs" / "roadmap.md"
+        original = roadmap.read_text(encoding="utf-8")
+        roadmap.write_text(
+            original.replace(f"`v{self.version}`", "`v0.0.1`", 1), encoding="utf-8",
+        )
 
         result = self.validate()
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
-            f"docs/releases/v{self.version}.md exists for the declared baseline",
-            result.stdout)
+            f"docs/roadmap.md release baseline matches plugin.json version "
+            f"(actual=v0.0.1, expected=v{self.version})", result.stdout)
+        roadmap.write_text(original, encoding="utf-8")
+        restored = self.validate()
+        self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
+
+    def test_unparseable_release_baseline_fails_closed(self) -> None:
+        for relative in ("CONTEXT.md", "docs/roadmap.md"):
+            for value in ("next", "0.25", f"{self.version}.1"):
+                with self.subTest(document=relative, version=value):
+                    path = self.root / relative
+                    original = path.read_text(encoding="utf-8")
+                    path.write_text(
+                        original.replace(f"`v{self.version}`", f"`v{value}`", 1),
+                        encoding="utf-8",
+                    )
+
+                    result = self.validate()
+
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"FAIL  {relative} declares a release baseline", result.stdout)
+                    self.assertIn(f"expected=v{self.version}", result.stdout)
+                    path.write_text(original, encoding="utf-8")
+
+    def test_malformed_claim_beside_a_valid_baseline_fails_closed(self) -> None:
+        roadmap = self.root / "docs" / "roadmap.md"
+        roadmap.write_text(
+            roadmap.read_text(encoding="utf-8") + "\n本地可核验的正式发布基线为 `next`。\n",
+            encoding="utf-8",
+        )
+
+        result = self.validate()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL  docs/roadmap.md declares a release baseline", result.stdout)
+
+    def test_missing_roadmap_baseline_document_fails(self) -> None:
+        (self.root / "docs" / "roadmap.md").unlink()
+
+        result = self.validate()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL  docs/roadmap.md declares a release baseline", result.stdout)
+        self.assertIn(f"expected=v{self.version}", result.stdout)
+
+    def test_release_baseline_without_a_release_record_fails(self) -> None:
+        # 版本仍与 manifest 一致，只移除两份文档共同依赖的发布记录。
+        (self.root / "docs" / "releases" / f"v{self.version}.md").unlink()
+
+        result = self.validate()
+
+        self.assertNotEqual(result.returncode, 0)
+        for relative in ("CONTEXT.md", "docs/roadmap.md"):
+            self.assertIn(
+                f"{relative}: docs/releases/v{self.version}.md exists for the declared baseline "
+                f"(actual=v{self.version}, expected=v{self.version})", result.stdout)
 
     def test_release_baseline_removed_from_context_fails(self) -> None:
         self.rewrite_release_baseline(None)
