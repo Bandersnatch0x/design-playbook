@@ -182,25 +182,35 @@ def test_scene_edit_immediate_confirm_switch_cancel_and_replay() -> None:
         observed["a1Revisit"] = a1_revisit
         capture(page, "03-a1-replay-after-revisit")
 
-        # Cancel a pending switch: no navigation, no fake rollback claim.
-        page.click('.dpb-scene-btn[data-scene-id="scene-a-2"]')
-        page.evaluate("""() => new Promise(function (resolve, reject) {
-          var started = Date.now();
-          function poll() {
-            var btn = document.getElementById('dpb-scene-cancel-nav');
-            if (btn && !btn.hidden) {
-              btn.click();
-              resolve(true);
-              return;
+        # 重访后编辑器没有待结算内容；固定 pending/drain，避免 settling 在下一帧前结束。
+        restore_editor = page.evaluate_handle("""() => {
+          var originalPending = window.dpbSceneEditorPending;
+          var originalDrain = window.dpbDrainVisualEdits;
+          var pending = function () { return true; };
+          var drain = function () { return new Promise(function () {}); };
+          window.dpbSceneEditorPending = pending;
+          window.dpbDrainVisualEdits = drain;
+          return function () {
+            // 取消会重新挂载编辑器，不能用旧闭包覆盖新实例的钩子。
+            if (window.dpbSceneEditorPending === pending) {
+              window.dpbSceneEditorPending = originalPending;
             }
-            if (Date.now() - started > 3000) {
-              reject(new Error('cancel navigation button never appeared'));
-              return;
+            if (window.dpbDrainVisualEdits === drain) {
+              window.dpbDrainVisualEdits = originalDrain;
             }
-            requestAnimationFrame(poll);
-          }
-          poll();
-        })""")
+          };
+        }""")
+        try:
+            page.click('.dpb-scene-btn[data-scene-id="scene-a-2"]')
+            page.wait_for_selector('#dpb-scene-cancel-nav:not([hidden])')
+            # 已捕获的 drain 仍 pending；取消前恢复钩子，避免影响重新激活。
+            restore_editor.evaluate("restore => restore()")
+            page.click('#dpb-scene-cancel-nav')
+        finally:
+            # 只恢复钩子，不 resolve 被取消的 drain，以免旧批次在新激活上结算。
+            restore_editor.evaluate("restore => restore()")
+            restore_editor.dispose()
+
         wait_status(page, "active")
         page.wait_for_function(
             "() => { var el = document.activeElement;"
