@@ -12,7 +12,7 @@ The user wants installs for the full modern agent matrix (28 agents:
 Cursor, OpenCode, GitHub Copilot, Gemini CLI, Windsurf, Qoder, Kiro,
 Amp, Trae, Antigravity, ...). Two research rounds
 (`.scratch/platform-adapter/research{,2}.md`, snapshots summarized in
-`docs/specs/2026-08-28-multi-platform-adapter.md`) surveyed
+the now-local planning file `.agents/specs/2026-08-28-multi-platform-adapter.md`) surveyed
 auto-embedded, spec-kit (upstream), ruler, rulesync, vibe-rules,
 BMAD-METHOD, ai-rulez, and the Linux Foundation AGENTS.md standard.
 Findings: npx is the dominant entry form (4/6 active tools); the two
@@ -62,9 +62,9 @@ exist, so breadth requires explicit, honest degradation.
 
 ## Consequences
 
-- New tracked spec: `docs/specs/2026-08-28-multi-platform-adapter.md`
-  (platform matrix + artifact map + slice plan) is the implementation
-  authority.
+- The spec (`.agents/specs/2026-08-28-multi-platform-adapter.md`, now local
+  planning) contained the platform matrix, artifact map, and slice plan. It
+  was the implementation authority for this work.
 - `release.py` version-lockstep extends to generated manifests via the
   generator templates, not new hand-edited version sites.
 - Adding an agent = adding a matrix row (+ renderer only if it rises
