@@ -58,6 +58,22 @@ class AgentRunStateRulesTests(unittest.TestCase):
         refs = rules_registry._parse_refs(entry.fields["related"])
         self.assertIn(("CRAFT-08", "2"), refs)
 
+    def test_state09_records_the_lifecycle_evidence_face(self) -> None:
+        entry = self.by_id["STATE-09"]
+        self.assertEqual(entry.version, 2)
+        check_inputs = entry.fields["check-inputs"].lower()
+        self.assertIn("controlled fixture", check_inputs)
+        for condition in (
+            "normal completion", "interruption", "incomplete", "error", "retry",
+        ):
+            with self.subTest(condition):
+                self.assertIn(condition, check_inputs)
+        self.assertIn("announcements and their text", check_inputs)
+        rendered = entry.fields["signals-rendered"].lower()
+        self.assertIn("announces the complete answer", rendered)
+        self.assertIn("no announcement at all", rendered)
+        self.assertIn("per-condition announcement count", rendered)
+
     def test_order_line_matches_the_loaded_entries(self) -> None:
         text = REGISTRY_PATH.read_text(encoding="utf-8")
         order_line = re.search(r"^order:[ \t]*(.+)$", text, re.M)
