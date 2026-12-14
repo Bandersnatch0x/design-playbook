@@ -48,6 +48,7 @@ from design_playbook.scripts.run_profile import (  # noqa: E402
     RunProfile,
     parse_run_profile,
 )
+from tests.registry_fixtures import copy_current_run  # noqa: E402
 
 UPGRADE_RUN = PKG / "examples" / "export-pointfix-upgrade" / "run"
 STOP_RUN = PKG / "examples" / "export-retry-stop" / "run"
@@ -465,12 +466,13 @@ class FixtureWalkthroughTests(unittest.TestCase):
         )
 
     def _copy(self, example: str, tmp: str) -> Path:
-        base = shutil.copytree(PKG / "examples" / example,
-                               Path(tmp) / example)
-        return base / "run"
+        base = Path(tmp) / example
+        shutil.copytree(PKG / "examples" / example / "project", base / "project")
+        return copy_current_run(PKG / "examples" / example / "run", base / "run")
 
     def test_boundary_escalation_fixture_reaches_pass(self) -> None:
-        result = self._validate(UPGRADE_RUN)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._validate(self._copy("export-pointfix-upgrade", tmp))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("RUN OK", result.stdout)
         self.assertIn("escalation E5 -> P2 recorded", result.stdout)

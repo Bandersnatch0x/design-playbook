@@ -37,6 +37,7 @@ from design_playbook.scripts.g8_run_registry import (  # noqa: E402
     load_registry,
 )
 from design_playbook.scripts.run_profile import parse_run_profile  # noqa: E402
+from tests.registry_fixtures import copy_current_run, current_craft_text  # noqa: E402
 
 P3_BASE = PKG / "examples" / "export-upgrade"
 P3_RUN = P3_BASE / "run"
@@ -99,7 +100,7 @@ def _copy_fixture(base: Path, tmp: Path) -> tuple[Path, Path]:
     """Copy <base>/project + <base>/run into tmp; return (run, project)."""
     run = Path(tmp) / "run"
     project = Path(tmp) / "project"
-    shutil.copytree(base / "run", run)
+    copy_current_run(base / "run", run)
     shutil.copytree(base / "project", project)
     return run, project
 
@@ -119,7 +120,7 @@ def _prepare_executable(base: Path, tmp: Path) -> tuple[Path, Path]:
     project = Path(tmp) / "project"
     run = project / ".scratch" / "run"
     shutil.copytree(base / "project", project)
-    shutil.copytree(base / "run", run)
+    copy_current_run(base / "run", run)
     shutil.rmtree(run / "design-baseline", ignore_errors=True)
     _write(project / "src" / "theme.css", THEME_CSS)
     design_baseline.prepare(project, run)
@@ -302,8 +303,8 @@ class ShowcaseG8CoverageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.entries, _ = load_registry()
-        cls.craft_text = (cls.SHOWCASE_RUN / "craft-guard.md").read_text(
-            encoding="utf-8")
+        cls.craft_text = current_craft_text(
+            (cls.SHOWCASE_RUN / "craft-guard.md").read_text(encoding="utf-8"))
         profile = parse_run_profile(
             (cls.SHOWCASE_RUN / "plan.md").read_text(encoding="utf-8"))
         cls.tier = profile.tier if profile is not None else None
@@ -347,9 +348,10 @@ class ShowcaseStrictRunTests(unittest.TestCase):
 
     def test_case_reader_passes_default_strict_validation(self) -> None:
         for with_contract in (False, True):
-            with self.subTest(with_contract=with_contract):
-                result = self._validate_run(
-                    self.SHOWCASE_RUN, with_contract=with_contract)
+            with self.subTest(with_contract=with_contract), \
+                    tempfile.TemporaryDirectory() as tmp:
+                run = copy_current_run(self.SHOWCASE_RUN, Path(tmp) / "run")
+                result = self._validate_run(run, with_contract=with_contract)
                 self.assertEqual(
                     result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("RUN OK", result.stdout)
@@ -412,7 +414,7 @@ class ShowcaseStrictRunTests(unittest.TestCase):
     def test_missing_bound_artifact_fails_default_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp) / "run"
-            shutil.copytree(self.SHOWCASE_RUN, run)
+            copy_current_run(self.SHOWCASE_RUN, run)
             baseline = self._validate_run(run)
             self.assertEqual(
                 baseline.returncode, 0, baseline.stdout + baseline.stderr)

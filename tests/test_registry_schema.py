@@ -67,6 +67,21 @@ class ProtocolFaceTests(unittest.TestCase):
         self.assertLessEqual(signal_count, 8)
         self.assertEqual(_errors(REGISTRY_TEXT), [])
 
+    def test_presented_controls_are_registered_as_advisory_actionability(self) -> None:
+        entries = rules_registry.load_registry(REGISTRY_PATH)
+        entry = next(item for item in entries if item.id == "ACT-01")
+        self.assertEqual(entry.version, 1)
+        self.assertEqual(entry.fields["title"], "Presented controls are actionable")
+        self.assertEqual(entry.fields["authority"], "usability-heuristic")
+        self.assertEqual(entry.fields["check-type"], "protocol-check")
+        self.assertEqual(entry.fields["evidence-method"], "runtime-observation")
+        self.assertEqual(entry.fields["severity-default"], "S2 / fact")
+        self.assertEqual(entry.status, "advisory")
+        self.assertIn("center/edge hit-test", entry.fields["check-inputs"])
+        self.assertIn("overlay rather than the control", entry.fields["signals-rendered"])
+        self.assertIn("active modal or dialog", entry.fields["exceptions"])
+        self.assertEqual(_errors(REGISTRY_TEXT), [])
+
     def test_missing_fix_fails(self) -> None:
         errors = _errors(_mutate("CRAFT-01", "fix", None))
         self.assertIn("CRAFT-01: missing required field fix", errors)

@@ -23,6 +23,11 @@ FAIL = FIX / "fail"
 # solely under the explicit --legacy opt-out.
 LEGACY = FIX / "legacy"
 
+if str(PACKAGE) not in sys.path:
+    sys.path.insert(0, str(PACKAGE))
+
+from tests.registry_fixtures import copy_current_run  # noqa: E402
+
 _BASELINE_OWNER_PATH = (
     PACKAGE / "skills" / "design-baseline" / "scripts" / "design_baseline.py")
 _BASELINE_SPEC = importlib.util.spec_from_file_location(
@@ -193,7 +198,7 @@ def _executable_example(base: Path, tmp: Path) -> tuple[Path, Path]:
     project = Path(tmp) / "project"
     run_dir = project / ".scratch" / "run"
     shutil.copytree(base / "project", project)
-    shutil.copytree(base / "run", run_dir)
+    copy_current_run(base / "run", run_dir)
     shutil.rmtree(run_dir / "design-baseline", ignore_errors=True)
     _write_text(project / "src" / "theme.css", THEME_CSS)
     design_baseline.prepare(project, run_dir)
@@ -1965,47 +1970,51 @@ def main() -> int:
     # Static P2 walkthrough ("data export entry"): shaping session + registry
     # audit + six-block report with one Recirculate round. Runs the whole
     # seam — G1 deepened / G2-G4 / G6 / G7 / G9 / G11 — to a Pass verdict.
-    p2_run = PACKAGE / "examples" / "export-entry" / "run"
-    p2_project = PACKAGE / "examples" / "export-entry" / "project"
-    expect_valid(
-        failures,
-        "vnext/p2-export-entry-full-chain",
-        p2_run / "spec.md",
-        p2_run / "point-back.md",
-        "--evidence-dir",
-        str(p2_run / "evidence"),
-        "--run-root",
-        str(p2_run),
-        "--contract-project",
-        str(p2_project),
-        "--contract-run",
-        str(p2_run),
-        "--shaping-dir",
-        str(p2_run / "shaping"),
-        legacy=True,
-    )
-    expect_valid(
-        failures,
-        "vnext/p2-export-entry-strict-coverage",
-        p2_run / "spec.md",
-        p2_run / "point-back.md",
-        "--evidence-dir",
-        str(p2_run / "evidence"),
-        "--run-root",
-        str(p2_run),
-        "--contract-project",
-        str(p2_project),
-        "--contract-run",
-        str(p2_run),
-        "--shaping-dir",
-        str(p2_run / "shaping"),
-        "--require-evidence",
-        "--require-coverage",
-    )
-
-    # G9 negative: a shaping log with an event outside the closed enum.
+    # 当前注册表只回放临时副本，不改写存档 run。
     with tempfile.TemporaryDirectory() as tmp:
-        bad_shaping = Path(tmp) / "shaping"
+        root = Path(tmp)
+        p2_base = PACKAGE / "examples" / "export-entry"
+        p2_run = copy_current_run(p2_base / "run", root / "run")
+        p2_project = root / "project"
+        shutil.copytree(p2_base / "project", p2_project)
+        expect_valid(
+            failures,
+            "vnext/p2-export-entry-full-chain",
+            p2_run / "spec.md",
+            p2_run / "point-back.md",
+            "--evidence-dir",
+            str(p2_run / "evidence"),
+            "--run-root",
+            str(p2_run),
+            "--contract-project",
+            str(p2_project),
+            "--contract-run",
+            str(p2_run),
+            "--shaping-dir",
+            str(p2_run / "shaping"),
+            legacy=True,
+        )
+        expect_valid(
+            failures,
+            "vnext/p2-export-entry-strict-coverage",
+            p2_run / "spec.md",
+            p2_run / "point-back.md",
+            "--evidence-dir",
+            str(p2_run / "evidence"),
+            "--run-root",
+            str(p2_run),
+            "--contract-project",
+            str(p2_project),
+            "--contract-run",
+            str(p2_run),
+            "--shaping-dir",
+            str(p2_run / "shaping"),
+            "--require-evidence",
+            "--require-coverage",
+        )
+
+        # G9 反例：成形日志事件不在闭集内。
+        bad_shaping = root / "bad-shaping"
         _write_text(bad_shaping / "shaping-log.jsonl", '{"event": "exploded"}\n')
         expect_invalid(
             failures,
@@ -2018,14 +2027,13 @@ def main() -> int:
             legacy=True,
         )
 
-    # G11 negative: vNext-shaped report without a Coverage statement block.
-    broken_pb = (
-        (p2_run / "point-back.md")
-        .read_text(encoding="utf-8")
-        .replace("## Coverage statement", "## Coverage draft", 1)
-    )
-    with tempfile.TemporaryDirectory() as tmp:
-        pb = Path(tmp) / "point-back.md"
+        # G11 反例：报告缺少覆盖声明。
+        broken_pb = (
+            (p2_run / "point-back.md")
+            .read_text(encoding="utf-8")
+            .replace("## Coverage statement", "## Coverage draft", 1)
+        )
+        pb = root / "point-back.md"
         _write_text(pb, broken_pb)
         expect_invalid(
             failures,

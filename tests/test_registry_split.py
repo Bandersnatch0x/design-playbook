@@ -27,6 +27,7 @@ from design_playbook.scripts import g8_run_registry as g8  # noqa: E402
 from design_playbook.scripts import g10_design_decisions as g10  # noqa: E402
 from design_playbook.scripts import rules_registry as pkg_rules  # noqa: E402
 from design_playbook.scripts import validate_run as vr  # noqa: E402
+from tests.registry_fixtures import copy_current_run, current_craft_text  # noqa: E402
 
 REGISTRY_PATH = PKG / "skills" / "design-playbook" / "references" / "rules.md"
 
@@ -67,9 +68,9 @@ def _write_index(root: Path, parts: dict[str, str], order: list[str],
 class RealLayoutTests(unittest.TestCase):
     def test_shipped_index_loads_every_entry_in_declared_order(self) -> None:
         entries = rules_registry.load_registry(REGISTRY_PATH)
-        self.assertEqual(len(entries), 36)
+        self.assertEqual(len(entries), 37)
         self.assertEqual(entries[0].id, "CRAFT-01")
-        self.assertEqual(entries[-1].id, "CRAFT-12")
+        self.assertEqual(entries[-1].id, "ACT-01")
         self.assertGreaterEqual(
             len({entry.source for entry in entries}), 2,
             "shipped registry must be physically split",
@@ -382,12 +383,12 @@ class ConsumerFailureTests(unittest.TestCase):
 
     def test_g8_p3_empty_audit_reports_every_missing_row(self) -> None:
         entries, _ = g8.load_registry()
-        self.assertEqual(len(g8.check_g8_run("", entries, "P3")), 36)
+        self.assertEqual(len(g8.check_g8_run("", entries, "P3")), 37)
 
     def test_new_template_rule_cannot_disappear_from_full_audit(self) -> None:
         entries, _ = g8.load_registry()
         craft = (PKG / "examples" / "export-entry" / "run" / "craft-guard.md")
-        text = craft.read_text(encoding="utf-8")
+        text = current_craft_text(craft.read_text(encoding="utf-8"))
         self.assertEqual(g8.check_g8_run(text, entries, "P2"), [])
         missing = "\n".join(
             line for line in text.splitlines() if not line.startswith("| CRAFT-12@")
@@ -435,7 +436,8 @@ class ConsumerFailureTests(unittest.TestCase):
             )
 
     def test_validate_run_main_projects_layout_error_as_json(self) -> None:
-        run = PKG / "examples" / "export-entry" / "run"
+        source = PKG / "examples" / "export-entry" / "run"
+        run = copy_current_run(source, self.root / "run")
         argv = [
             "validate_run.py", str(run / "spec.md"), str(run / "point-back.md"),
             "--run-root", str(run), "--legacy", "--format", "json",

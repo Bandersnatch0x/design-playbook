@@ -30,6 +30,7 @@ from design_playbook.scripts.dd_entries import (  # noqa: E402
     parse_dd_entries,
 )
 from design_playbook.scripts.g10_design_decisions import check_g10  # noqa: E402
+from tests.registry_fixtures import copy_current_run  # noqa: E402
 
 P2_RUN = PKG / "examples" / "export-entry" / "run"
 P3_BASE = PKG / "examples" / "export-upgrade"
@@ -75,7 +76,7 @@ def _prepare_executable(tmp: Path) -> tuple[Path, Path]:
     project = tmp / "project"
     run = project / ".scratch" / "run"
     shutil.copytree(P3_BASE / "project", project)
-    shutil.copytree(P3_RUN, run)
+    copy_current_run(P3_RUN, run)
     shutil.rmtree(run / "design-baseline", ignore_errors=True)
     _write(project / "src" / "theme.css", THEME_CSS)
     design_baseline.prepare(project, run)
@@ -712,6 +713,13 @@ class RunProfileSignalTests(unittest.TestCase):
 class FixtureWalkthroughTests(unittest.TestCase):
     """Issue #37: the fixture run demonstrates the whole E-tier arc."""
 
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        root = Path(self._temp.name)
+        self.p2_run = copy_current_run(P2_RUN, root / "run")
+        shutil.copytree(P2_RUN.parent / "project", root / "project")
+
     def _validate(
         self, run: Path, project: Path, *extra: str
     ) -> subprocess.CompletedProcess[str]:
@@ -787,19 +795,17 @@ class FixtureWalkthroughTests(unittest.TestCase):
         self.assertIn("G10 OK", result.stdout)
 
     def test_p2_fixture_chain_with_dd_blocks(self) -> None:
-        # S2 extends the S1 P2 fixture in place: R/C entries pass G10 with
-        # discovery via --run-root (no explicit --decision-report needed).
-        # The fixture has no preview transaction, so the fail-closed default
-        # would fail G5 for an unrelated reason; pin evidence + coverage.
+        # 临时回放同步当前规则台账；存档 run 保持原样。
+        run = self.p2_run
         result = subprocess.run(
             [sys.executable,
              str(PKG / "scripts" / "validate_run.py"),
-             str(P2_RUN / "spec.md"), str(P2_RUN / "point-back.md"),
-             "--evidence-dir", str(P2_RUN / "evidence"),
-             "--run-root", str(P2_RUN),
-             "--contract-project", str(P2_RUN.parent / "project"),
-             "--contract-run", str(P2_RUN),
-             "--shaping-dir", str(P2_RUN / "shaping"),
+             str(run / "spec.md"), str(run / "point-back.md"),
+             "--evidence-dir", str(run / "evidence"),
+             "--run-root", str(run),
+             "--contract-project", str(run.parent / "project"),
+             "--contract-run", str(run),
+             "--shaping-dir", str(run / "shaping"),
              "--require-evidence", "--require-coverage"],
             capture_output=True, text=True, check=False,
             encoding="utf-8", errors="replace",

@@ -1036,6 +1036,8 @@ def validate_registry(banned: re.Pattern[str]) -> list[rules_registry.RuleEntry]
         # 2026-12-09 batch: streaming announcement cadence.
         + ["STATE-09"]
         + list(_registry_craft_ids[10:])
+        # 2026-12-14 batch: presented-control actionability.
+        + ["ACT-01"]
     )
     registry_ids = tuple(entry.id for entry in registry_entries)
     check(
