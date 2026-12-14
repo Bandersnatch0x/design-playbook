@@ -70,7 +70,7 @@ class ProtocolFaceTests(unittest.TestCase):
     def test_presented_controls_are_registered_as_advisory_actionability(self) -> None:
         entries = rules_registry.load_registry(REGISTRY_PATH)
         entry = next(item for item in entries if item.id == "ACT-01")
-        self.assertEqual(entry.version, 2)
+        self.assertEqual(entry.version, 3)
         self.assertEqual(entry.fields["title"], "Presented controls are actionable")
         self.assertEqual(entry.fields["authority"], "usability-heuristic")
         self.assertEqual(entry.fields["check-type"], "protocol-check")
