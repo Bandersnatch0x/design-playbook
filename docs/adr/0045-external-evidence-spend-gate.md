@@ -697,3 +697,22 @@ pre-approve anything. The twenty-one dated exceptions recorded above stay as
 history; they are not renewed by this section.
 
 Evidence for this ruling: `.agents/research/ui-ai-radar/2026-12-09-day-90-review.md`.
+
+## Amendment (2026-12-14): bounded actionability and lifecycle evidence
+
+The maintainer authorizes two rule-text changes, limited to the first-party UX
+rule registry and its index: register `ACT-01` as an advisory protocol check for
+presented-control actionability, and extend `STATE-09`'s `check-inputs` and
+`signals-rendered` to cover a controlled fixture and the five completion,
+interruption, incomplete-output, error, and retry conditions, with announcement
+counts and content recorded per condition. `STATE-09` advances from `@1` to `@2`;
+previously recorded run artifacts remain historical and unchanged.
+
+This amendment authorizes no new runtime, script, detector, or machine-enforced
+promotion, and changes no verdict or severity semantics. It is reversible by
+removing the `ACT-01` entry and reverting the `STATE-09` text and version. The
+assessment and supporting proposal are recorded in
+`.agents/research/ui-ai-radar/2026-12-14-rule-change-plan-assessment.md`,
+`.agents/research/ui-ai-radar/2026-12-12-state09-lifecycle-proposal.md`, and
+`.agents/research/ui-ai-radar/2026-12-12-vre-fixture-experiment.md`. No
+`release-authorization` is granted by this amendment.
