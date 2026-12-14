@@ -7,11 +7,11 @@ from pathlib import Path
 
 
 ACT01_BLOCKED_ROW = (
-    "| ACT-01@2 | blocked | 当前注册表测试回放：存档未采集控件命中与禁用状态证据 "
+    "| ACT-01@3 | blocked | 当前注册表测试回放：存档未采集控件命中与禁用状态证据 "
     "| - | - | - | - | - |"
 )
 STATE09_VERSION = 2
-ACT01_VERSION = 2
+ACT01_VERSION = 3
 _STATE09_ROW_RE = re.compile(r"^\| STATE-09@(\d+) \|")
 _ACT01_ROW_RE = re.compile(r"^\| ACT-01@(\d+) \|")
 
