@@ -79,6 +79,8 @@ class ProtocolFaceTests(unittest.TestCase):
         self.assertEqual(entry.status, "advisory")
         self.assertIn("center/edge hit-test", entry.fields["check-inputs"])
         self.assertIn("overlay rather than the control", entry.fields["signals-rendered"])
+        self.assertIn("signals-source", entry.fields)
+        self.assertTrue(entry.fields["signals-source"].strip())
         self.assertIn("active modal or dialog", entry.fields["exceptions"])
         self.assertEqual(_errors(REGISTRY_TEXT), [])
 
