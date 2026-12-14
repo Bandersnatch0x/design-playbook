@@ -7,11 +7,13 @@ from pathlib import Path
 
 
 ACT01_BLOCKED_ROW = (
-    "| ACT-01@1 | blocked | 当前注册表测试回放：存档未采集控件命中与禁用状态证据 "
+    "| ACT-01@2 | blocked | 当前注册表测试回放：存档未采集控件命中与禁用状态证据 "
     "| - | - | - | - | - |"
 )
 STATE09_VERSION = 2
+ACT01_VERSION = 2
 _STATE09_ROW_RE = re.compile(r"^\| STATE-09@(\d+) \|")
+_ACT01_ROW_RE = re.compile(r"^\| ACT-01@(\d+) \|")
 
 
 def current_craft_text(text: str) -> str:
@@ -19,6 +21,10 @@ def current_craft_text(text: str) -> str:
     lines = [
         _STATE09_ROW_RE.sub(f"| STATE-09@{STATE09_VERSION} |", line)
         for line in text.splitlines()
+    ]
+    lines = [
+        _ACT01_ROW_RE.sub(f"| ACT-01@{ACT01_VERSION} |", line)
+        for line in lines
     ]
     text = "\n".join(lines).rstrip() + "\n"
     if not any(line.startswith("| ACT-01@") for line in lines):
