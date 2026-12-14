@@ -41,6 +41,7 @@ from design_playbook.scripts.interaction_dimensions import (  # noqa: E402
     check_dimensions,
     dimension_keys,
 )
+from tests.registry_fixtures import copy_current_run, current_craft_text  # noqa: E402
 from design_playbook.scripts.method_semantics import (  # noqa: E402
     HUMAN_SUBJECT_METHODS,
     METHODS,
@@ -52,7 +53,8 @@ from design_playbook.scripts.method_semantics import (  # noqa: E402
 P2_RUN = PKG / "examples" / "export-entry" / "run"
 P2_POINTBACK = (P2_RUN / "point-back.md").read_text(encoding="utf-8")
 P2_SPEC = (P2_RUN / "spec.md").read_text(encoding="utf-8")
-P2_CRAFT = (P2_RUN / "craft-guard.md").read_text(encoding="utf-8")
+P2_CRAFT = current_craft_text(
+    (P2_RUN / "craft-guard.md").read_text(encoding="utf-8"))
 MANIFEST_LINES = [
     json.loads(line)
     for line in (P2_RUN / "evidence" / "manifest.jsonl")
@@ -442,13 +444,15 @@ class G8RunRegistryTests(unittest.TestCase):
     def test_cli_on_fixture_run(self) -> None:
         env = dict(os.environ)
         env["PYTHONPATH"] = str(PKG) + os.pathsep + env.get("PYTHONPATH", "")
-        result = subprocess.run(
-            [sys.executable,
-             str(PKG / "scripts" / "g8_run_registry.py"),
-             str(P2_RUN / "craft-guard.md")],
-            capture_output=True, text=True, check=False,
+        with tempfile.TemporaryDirectory() as tmp:
+            run = copy_current_run(P2_RUN, Path(tmp) / "run")
+            result = subprocess.run(
+                [sys.executable,
+                 str(PKG / "scripts" / "g8_run_registry.py"),
+                 str(run / "craft-guard.md")],
+                capture_output=True, text=True, check=False,
                 encoding="utf-8", errors="replace", env=env,
-        )
+            )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("G8 OK", result.stdout)
 
@@ -495,7 +499,11 @@ class FixtureWalkthroughTests(unittest.TestCase):
         )
 
     def test_full_chain_still_reaches_pass(self) -> None:
-        result = self._validate(P2_RUN)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = copy_current_run(P2_RUN, root / "run")
+            shutil.copytree(P2_RUN.parent / "project", root / "project")
+            result = self._validate(run)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("RUN OK", result.stdout)
         self.assertNotIn("quarantined", result.stdout)

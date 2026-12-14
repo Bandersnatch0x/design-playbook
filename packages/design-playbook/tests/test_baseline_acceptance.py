@@ -35,6 +35,7 @@ BASE = PACKAGE / "examples" / "export-upgrade"
 if str(PACKAGE) not in sys.path:
     sys.path.insert(0, str(PACKAGE))
 
+from tests.registry_fixtures import copy_current_run  # noqa: E402
 from design_playbook.scripts import run_facts as run_facts_module  # noqa: E402
 from design_playbook.scripts.run_facts import (  # noqa: E402
     BaselineCapture,
@@ -77,7 +78,7 @@ def _locate(tmp: Path, *, name: str = "run") -> tuple[Path, Path]:
     project = tmp / "project"
     run = project / ".scratch" / name
     shutil.copytree(BASE / "project", project)
-    shutil.copytree(BASE / "run", run)
+    copy_current_run(BASE / "run", run)
     shutil.rmtree(run / "design-baseline", ignore_errors=True)
     return project, run
 
@@ -157,7 +158,7 @@ def _sibling_fixture(tmp: Path) -> tuple[Path, Path]:
     project = tmp / "project"
     run = tmp / "run"
     shutil.copytree(BASE / "project", project)
-    shutil.copytree(BASE / "run", run)
+    copy_current_run(BASE / "run", run)
     shutil.rmtree(run / "design-baseline", ignore_errors=True)
     return project, run
 

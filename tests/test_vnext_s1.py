@@ -25,6 +25,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import rules_registry  # noqa: E402
+from tests.registry_fixtures import copy_current_run  # noqa: E402
 from design_playbook.scripts import g11_coverage  # noqa: E402
 from design_playbook.scripts._diagnostics import finding, render_text  # noqa: E402
 from design_playbook.scripts.g1_spec import check_spec  # noqa: E402
@@ -72,7 +73,7 @@ class RegistryTests(unittest.TestCase):
                "STATE-05", "STATE-06", "STATE-07", "STATE-08",
                # 2026-12-09 batch: streaming announcement cadence.
                "STATE-09",
-               "CRAFT-11", "CRAFT-12"],
+               "CRAFT-11", "CRAFT-12", "ACT-01"],
         )
         self.assertEqual(
             rules_registry.validate_registry(entries), [])
@@ -720,8 +721,15 @@ class G1DeepeningTests(unittest.TestCase):
 class FixtureRunGateTests(unittest.TestCase):
     """Exit criterion 2: the fixture run clears the whole chain to Pass."""
 
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        root = Path(self._temp.name)
+        self.run_dir = copy_current_run(FIXTURE_RUN, root / "run")
+        shutil.copytree(FIXTURE_RUN.parent / "project", root / "project")
+
     def _validate(self, *extra: str) -> subprocess.CompletedProcess[str]:
-        run_dir = FIXTURE_RUN
+        run_dir = self.run_dir
         return subprocess.run(
             [
                 sys.executable,
