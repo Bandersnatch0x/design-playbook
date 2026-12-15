@@ -322,9 +322,10 @@
         inlineStyle.cssText = (selectedRef.current && selectedRef.current.inlineStyle) || "";
         return protocol.begin({ property: property, value: value, action: action,
           origin: origin, entry: entry || null,
-          // No selection means no target, whatever a replay entry carries: the
-          // store refuses an empty locator as the unavailable round it is.
-          locator: selectedRef.current ? (entry ? entry[0].locator : selectedRef.current.selector) : null,
+          // A replay entry names its own target even after the live selection
+          // was cleared; a fresh edit needs the current selection (no selection
+          // means no target, which the store refuses as the unavailable round).
+          locator: entry ? entry[0].locator : (selectedRef.current ? selectedRef.current.selector : null),
           oldValue: inlineStyle.getPropertyValue(property),
           draft: draftsRef.current[property],
           viewport: entry ? entry[0].viewport : window.DPB_ACTIVE_VIEWPORT || "any" });
@@ -430,6 +431,14 @@
               setSelected(selection);
               setDrafts(protocol.acceptSelection(snapshot(selection)));
             }
+            break;
+          case "selection-cleared":
+            // Pin off cleared the frame selection: the parent drops the old
+            // selector and drafts too, so nothing can target it any more.
+            clearAllDraftTimers();
+            setSelected(null);
+            setDrafts(protocol.acceptSelection({}));
+            setInvalid({});
             break;
           case "rejected":
             // The refusal belongs to the store: it is terminal for that request id

@@ -106,14 +106,15 @@ function recordsOf(env) {
 async function table() {
   // ---- parse: the wire boundary ---------------------------------------------
   // First, before any store exists: `parse` is the boundary, and it needs no
-  // round to answer. The four fixtures mirror the four `parent.postMessage` sites
-  // in `pin_bridge.js`, each message carrying exactly one shape, so a rename on
-  // the wire shows up here instead of as a whole area of red in the browser
-  // matrix.
+  // round to answer. The five fixtures mirror the five `parent.postMessage`
+  // shapes in `pin_bridge.js`, each message carrying exactly one shape, so a
+  // rename on the wire shows up here instead of as a whole area of red in the
+  // browser matrix.
   var wireReady = { dpbVisualEditReady: { bridgeVersion: 1, nonce: 4, routeUrl: "about:srcdoc" } };
   var wireSelection = { dpbVisualEditSelection: { selector: "#a", tag: "h2", textEditable: true,
     style: { color: "rgb(255, 0, 0)" }, inlineStyle: "color: red;", replay: false, requestId: 3 } };
   var wireRejected = { dpbVisualEditRejected: { requestId: 3, code: "visual_rejected" } };
+  var wireCleared = { dpbVisualEditSelectionCleared: true };
   var wireChange = { dpbVisualEditChange: { requestId: 3, selector: "#a",
     changes: [{ property: "color", oldValue: "", newValue: "red" }], replay: false } };
 
@@ -122,6 +123,8 @@ async function table() {
     "parse: ready carries the response the frame sent");
   eq(P.parse(wireSelection), { type: "selection", selection: wireSelection.dpbVisualEditSelection,
     gesture: false }, "parse: selection carries the snapshot the frame sent");
+  eq(P.parse(wireCleared), { type: "selection-cleared" },
+    "parse: a cleared selection is its own event, not an empty selection snapshot");
   eq(P.parse(wireRejected), { type: "rejected", requestId: 3, code: "visual_rejected" },
     "parse: rejected carries the id and the code");
   eq(P.parse(wireChange), { type: "change", requestId: 3, selector: "#a",
@@ -170,6 +173,11 @@ async function table() {
     dpbVisualEditChange: wireChange.dpbVisualEditChange }),
     { type: "selection", selection: wireSelection.dpbVisualEditSelection, gesture: false },
     "parse: selection outranks rejected and change");
+  eq(P.parse({ dpbVisualEditSelectionCleared: true,
+    dpbVisualEditRejected: wireRejected.dpbVisualEditRejected,
+    dpbVisualEditChange: wireChange.dpbVisualEditChange }),
+    { type: "selection-cleared" },
+    "parse: cleared outranks rejected and change");
   eq(P.parse({ dpbVisualEditRejected: wireRejected.dpbVisualEditRejected,
     dpbVisualEditChange: wireChange.dpbVisualEditChange }),
     { type: "rejected", requestId: 3, code: "visual_rejected" },
@@ -640,7 +648,8 @@ def test_the_shell_never_spells_a_wire_field() -> None:
     # outbound `{ dpbVisualEdit: message }` in `post` is the other direction.
     shell = SHELL.read_text(encoding="utf-8")
     for field in ("dpbVisualEditReady", "dpbVisualEditSelection",
-                  "dpbVisualEditRejected", "dpbVisualEditChange"):
+                  "dpbVisualEditSelectionCleared", "dpbVisualEditRejected",
+                  "dpbVisualEditChange"):
         assert field not in shell, field
     assert "protocol.parse(event.data || {})" in shell
 
@@ -650,8 +659,11 @@ def test_the_parser_is_the_only_reader_of_the_wire_names() -> None:
     # parser, so a second reader would be the boundary leaking back down.
     edits = EDITS.read_text(encoding="utf-8")
     for field in ("dpbVisualEditReady", "dpbVisualEditSelection",
-                  "dpbVisualEditRejected", "dpbVisualEditChange"):
-        assert edits.count(field) == 1, field
+                  "dpbVisualEditSelectionCleared", "dpbVisualEditRejected",
+                  "dpbVisualEditChange"):
+        # The cleared shape shares its prefix with the selection shape; count
+        # whole identifiers so the prefix match is not mistaken for a second reader.
+        assert len(re.findall(re.escape(field) + r"(?![A-Za-z])", edits)) == 1, field
 
 
 def test_the_gesture_prefix_has_one_reading_left() -> None:

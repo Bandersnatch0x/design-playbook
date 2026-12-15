@@ -698,6 +698,103 @@ def test_preview_mode_clears_selection_overlay_and_restores_prototype_clicks(edi
     assert [a.get("selector") for a in anchors] == ["#pick-target"]
 
 
+def test_preview_clears_parent_selection_and_float_layer_focus(editor_page):
+    """Preview clears the parent selection and hidden float controls leave Tab order.
+
+    Regression follow-ups from #184: the bridge cleared its own overlay but the
+    parent kept rendering the old selector, and the hidden float layer's sliders
+    stayed Tab-focusable because pointer-events:none only blocks the pointer.
+    """
+    from playwright.sync_api import expect
+
+    page = editor_page
+    proto = page.frame_locator("iframe.dpb-proto-frame")
+    proto.locator("body").evaluate(
+        """body => {
+          const button = document.createElement('button');
+          button.id = 'tab-start';
+          button.type = 'button';
+          button.textContent = 'Start';
+          button.style.cssText = 'position:absolute;left:10px;top:300px';
+          body.appendChild(button);
+        }"""
+    )
+    start = proto.locator("#tab-start")
+    selection = page.locator(".dpb-react-selection")
+
+    # Annotate selection: parent shows the selector and the float layer is visible.
+    select_target_only(page)
+    expect(selection).to_contain_text("panel-title")
+    old_text = selection.inner_text()
+    overlay = proto.locator("#dpb-selection-overlay")
+    toolbar = proto.locator("#dpb-text-toolbar")
+    expect(overlay).to_be_visible()
+    expect(toolbar).to_be_visible()
+
+    # Focus a float slider, then leave annotate for preview.
+    proto.locator(".dpb-move-body").focus()
+    assert proto.locator("body").evaluate(
+        "() => !!(document.activeElement && document.activeElement.closest"
+        " && document.activeElement.closest('#dpb-float-root'))") is True
+    page.locator("#dpb-mode-preview").click()
+    expect(page.locator("#dpb-mode-preview")).to_have_attribute("aria-pressed", "true")
+
+    # Parent selection state is cleared, not just the in-frame overlay.
+    expect(selection).not_to_contain_text("panel-title")
+    assert selection.inner_text() != old_text
+    expect(page.locator(".dpb-react-fields")).to_have_count(0)
+    assert proto.locator("body").evaluate(
+        "() => !document.activeElement || !document.activeElement.closest"
+        " || !document.activeElement.closest('#dpb-float-root')") is True
+
+    # Even when the residual overlay/toolbar are forced visible in preview they
+    # must not be reachable by Tab.
+    overlay.evaluate("el => el.style.display = 'block'")
+    toolbar.evaluate("el => el.style.display = 'flex'")
+    expect(overlay).to_be_visible()
+    expect(toolbar).to_be_visible()
+    start.focus()
+    stops = []
+    for _ in range(12):
+        page.keyboard.press("Tab")
+        stops.append(proto.locator("body").evaluate(
+            """() => {
+              const el = document.activeElement;
+              return el ? { tag: el.tagName.toLowerCase(), id: el.id || '',
+                cls: String(el.className || ''),
+                inFloat: !!(el.closest && el.closest('#dpb-float-root')) } : null;
+            }"""
+        ))
+    assert [stop for stop in stops if stop and stop["inFloat"]] == [], stops
+    overlay.evaluate("el => el.style.display = 'none'")
+    toolbar.evaluate("el => el.style.display = 'none'")
+
+    # Returning to annotate and selecting again restores the parent display and
+    # the keyboard-operable sliders.
+    page.locator("#dpb-mode-annotate").click()
+    expect(page.locator("#dpb-mode-annotate")).to_have_attribute("aria-pressed", "true")
+    select_target_only(page)
+    expect(selection).to_contain_text("panel-title")
+    expect(overlay).to_be_visible()
+    start.focus()
+    page.keyboard.press("Tab")
+    first = proto.locator("body").evaluate(
+        "() => { const el = document.activeElement; return el ? String(el.className || '') : null; }"
+    )
+    assert first is not None and "dpb-move-body" in first, first
+    before = proto.locator("#panel-title").evaluate(
+        "el => el.getBoundingClientRect().toJSON()")
+    page.keyboard.press("Shift+ArrowRight")
+    after = proto.locator("#panel-title").evaluate(
+        "el => el.getBoundingClientRect().toJSON()")
+    assert after["x"] == before["x"] + 10, (before, after)
+    page.keyboard.press("Tab")
+    second = proto.locator("body").evaluate(
+        "() => { const el = document.activeElement; return el ? String(el.className || '') : null; }"
+    )
+    assert second is not None and "dpb-resize-handle" in second, second
+
+
 def test_alignment_guide_visibility(editor_page):
     from playwright.sync_api import expect
 

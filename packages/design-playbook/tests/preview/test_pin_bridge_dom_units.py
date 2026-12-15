@@ -250,6 +250,7 @@ eq(body.children[body.children.length - 1] === root1, true, "float root appended
 var root2 = ensureFloatRoot();
 eq(root2 === root1, true, "second call reuses the root");
 eq(created.length, 1, "second call appends nothing");
+eq(root1.inert, true, "a float root created while pin is off starts inert");
 
 // buildDrawBadge: the badge the shell and the bridge both draw. One shared
 // builder, so a drift in the clamp or the class name shows up here.
