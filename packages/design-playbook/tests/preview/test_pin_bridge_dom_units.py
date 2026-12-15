@@ -14,7 +14,7 @@ surface is computed-style interplay and event wiring that a fake DOM would only
 exercise as fake, so the browser suites keep owning them. The one exception is
 the `dpbPinState` branch of the message listener: it is extracted on its own so
 the float-root `dpb-pin-off` toggle keeps a shipped-source assertion, with the
-selection-clearing helpers stubbed.
+selection-clearing helpers and `setFloatFocusable` stubbed.
 """
 from __future__ import annotations
 
@@ -43,7 +43,12 @@ var floatRoot = null;
 var pinOn = false;
 
 function clearHover() {}
-function clearVisualSelection() {}
+// The shipped helper also blurs an active control inside the root; the fake
+// DOM has no activeElement, so the stub keeps the observable inert contract.
+function setFloatFocusable(enabled) {
+  if (floatRoot) floatRoot.inert = !enabled;
+}
+function clearVisualSelection() { setFloatFocusable(false); }
 
 var escapeCalls = 0;
 var CSS = { escape: function (value) {
@@ -263,12 +268,15 @@ eq(root1.inert, true, "a float root created while pin is off starts inert");
 eq(root1.classList.contains("dpb-pin-off"), true, "float root born unpinned carries dpb-pin-off");
 dpbPinStateMessage({ dpbPinState: { on: true } });
 eq(root1.classList.contains("dpb-pin-off"), false, "pin on removes dpb-pin-off");
+eq(root1.inert, false, "pin on clears float-root inert");
 floatRoot = null;
 var rootPinned = ensureFloatRoot();
 eq(rootPinned.classList.contains("dpb-pin-off"), false, "float root born pinned omits dpb-pin-off");
+eq(rootPinned.inert, false, "float root born pinned is not inert");
 floatRoot = root1;
 dpbPinStateMessage({ dpbPinState: { on: false } });
 eq(root1.classList.contains("dpb-pin-off"), true, "pin off adds dpb-pin-off");
+eq(root1.inert, true, "pin off returns float-root to inert");
 
 // buildDrawBadge: the badge the shell and the bridge both draw. One shared
 // builder, so a drift in the clamp or the class name shows up here.
