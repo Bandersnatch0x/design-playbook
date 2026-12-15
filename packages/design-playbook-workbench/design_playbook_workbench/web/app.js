@@ -4619,6 +4619,8 @@ async function canvasUndoRedo(verb) {
     return;
   }
   if (!canvasTargetIsCurrent(project, canvas)) return;
+  // 这份回答属于发起时的草稿：期间草稿被显式丢弃，结果就不能落到当前页面。
+  const draftEpoch = state.canvasDraftEpoch;
   try {
     const payload = await api(
       ROUTES.canvasAction(project.projectId, canvas.canvasId, verb),
@@ -4634,6 +4636,17 @@ async function canvasUndoRedo(verb) {
       }
     );
     if (!canvasTargetIsCurrent(project, canvas)) return;
+    if (draftEpoch !== state.canvasDraftEpoch) return;
+    // 撤销/重做应答同样可以落在一次拖动中间：手势直接改内存文档，移动命令
+    // 要到 pointerup 才入队。此刻采用服务端文档会把进行中的位移改回撤销后
+    // 的布局，pointerup 再按手势起点算位移，拖动就会丢失或与撤销叠加。等
+    // 指针事务结束后再采用，让撤销后的文档 + 队列（含刚入队的移动命令）各
+    // 自生效一次；等待期间归属或草稿代号可能变化，解除后必须重查。
+    if (canvasGesture !== null) {
+      await waitForCanvasGestureEnd();
+      if (draftEpoch !== state.canvasDraftEpoch) return;
+      if (!canvasTargetIsCurrent(project, canvas)) return;
+    }
     failureNotes.clear(failure);
     adoptCanvasPayload(payload);
     setCanvasSaveState("saved");

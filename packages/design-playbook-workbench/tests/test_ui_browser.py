@@ -2196,6 +2196,44 @@ class CanvasDragDetailRaceTest(unittest.TestCase):
     })();
     """
 
+    UNDO_GATE_JS = r"""
+    (() => {
+      const originalFetch = window.fetch;
+      const gate = { armed: false, held: 0, released: 0, parsed: 0, release: null };
+      window.__undoGate = gate;
+      window.fetch = function (input, init) {
+        const url = typeof input === "string" ? input : (input && input.url) || "";
+        const method = (init && init.method) || (input && input.method) || "GET";
+        const isUndo = method.toUpperCase() === "POST" &&
+          /\/actions\/canvases\/[^/?#]+\/undo$/.test(url);
+        if (gate.armed && isUndo) {
+          gate.armed = false;
+          gate.held += 1;
+          const args = arguments;
+          const receiver = this;
+          return new Promise((resolve, reject) => {
+            gate.release = () => {
+              gate.release = null;
+              gate.released += 1;
+              Promise.resolve(originalFetch.apply(receiver, args)).then(
+                (response) => {
+                  const readJson = response.json.bind(response);
+                  response.json = () => readJson().then((payload) => {
+                    gate.parsed += 1;
+                    return payload;
+                  });
+                  resolve(response);
+                },
+                reject
+              );
+            };
+          });
+        }
+        return originalFetch.apply(this, arguments);
+      };
+    })();
+    """
+
     def setUp(self) -> None:
         self.h = WorkbenchHarness(consume_bootstrap=False)
         self.addCleanup(self.h.stop)
@@ -2558,6 +2596,78 @@ class CanvasDragDetailRaceTest(unittest.TestCase):
             node_id,
             lambda layout: abs(layout["x"] - (start["x"] + 2)) < 0.2,
             "the follow-up keyboard move",
+        )
+        self._expect_saved()
+
+    def test_an_undo_reply_landing_mid_drag_does_not_reset_the_move(self) -> None:
+        self.page.evaluate(self.UNDO_GATE_JS)
+        canvas_id, node_id = self._create_save_race_canvas()
+        start = self._server_layout(canvas_id, node_id)
+        scale = self._canvas_scale()
+        node = self.page.locator(f'.canvas-node[data-node-id="{node_id}"]')
+        node.scroll_into_view_if_needed()
+        node.click()
+        # An earlier keyboard move is saved so there is a step to undo.
+        self.page.locator("#canvas-viewport").press("ArrowRight")
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - (start["x"] + 1)) < 0.2,
+            "the keyboard move before undo",
+        )
+        self._expect_saved()
+        # The undo request is sent first; its reply is held across the drag.
+        self.page.evaluate("() => { window.__undoGate.armed = true; }")
+        self.page.locator("#canvas-undo").click()
+        self.page.wait_for_function(
+            "() => window.__undoGate.held >= 1", timeout=10_000
+        )
+        box = node.bounding_box()
+        assert box is not None
+        x = box["x"] + box["width"] / 3
+        y = box["y"] + box["height"] / 3
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.mouse.move(x + 30, y + 20)
+        # The held undo reply lands now, before pointerup, while the document
+        # already carries the dragged layout.
+        self.page.evaluate("() => window.__undoGate.release()")
+        self.page.wait_for_function(
+            "() => window.__undoGate.parsed >= 1", timeout=10_000
+        )
+        self.page.mouse.up()
+        expected_x = start["x"] + 30 / scale
+        expected_y = start["y"] + 20 / scale
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - expected_x) < 0.6
+            and abs(layout["y"] - expected_y) < 0.6,
+            "the undo and the drag each applied once after the undo reply",
+        )
+        self._expect_saved()
+        moved = node.bounding_box()
+        assert moved is not None
+        self.assertAlmostEqual(moved["x"] - box["x"], 30, delta=3)
+        self.assertAlmostEqual(moved["y"] - box["y"], 20, delta=3)
+
+        # The adopted counter and history are fresh: a later undo reverts the
+        # drag and a follow-up move saves instead of conflicting.
+        self.page.locator("#canvas-undo").click()
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - start["x"]) < 0.6
+            and abs(layout["y"] - start["y"]) < 0.6,
+            "undo after the drag",
+        )
+        self.page.locator("#canvas-viewport").press("ArrowRight")
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - (start["x"] + 1)) < 0.6
+            and abs(layout["y"] - start["y"]) < 0.6,
+            "the follow-up move after undo",
         )
         self._expect_saved()
 
