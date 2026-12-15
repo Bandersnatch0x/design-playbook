@@ -214,9 +214,23 @@
       floatRoot = document.createElement("div");
       floatRoot.id = "dpb-float-root";
       floatRoot.classList.toggle("dpb-pin-off", !pinOn);
+      floatRoot.inert = !pinOn;
       (document.body || document.documentElement).appendChild(floatRoot);
     }
     return floatRoot;
+  }
+  // pointer-events:none only stops the pointer: a forced-visible residual
+  // overlay would still accept Tab focus. inert takes the whole float layer out
+  // of focus order and the accessibility tree while pin is off; blur an active
+  // control inside it so focus does not stay stranded.
+  function setFloatFocusable(enabled) {
+    if (!floatRoot) return;
+    floatRoot.inert = !enabled;
+    var active = document.activeElement;
+    if (!enabled && active && floatRoot.contains && floatRoot.contains(active) &&
+        typeof active.blur === "function") {
+      active.blur();
+    }
   }
 
   function hsvToRgb(h, s, v) {
@@ -849,6 +863,7 @@
     el.classList.add("dpb-visual-edit-selected");
     ensureVisualOverlay();
     ensureTextToolbar();
+    setFloatFocusable(pinOn);
     updateOverlayPositions(el);
     parent.postMessage({ dpbVisualEditSelection: {
       selector: selector, tag: el.tagName.toLowerCase(), textEditable: isTextElement(el),
@@ -865,6 +880,8 @@
     if (toolbarEl) toolbarEl.style.display = "none";
     if (dimensionHud) dimensionHud.style.display = "none";
     hideGuides();
+    setFloatFocusable(false);
+    parent.postMessage({ dpbVisualEditSelectionCleared: true }, "*");
   }
   function clearHover() {
     if (hoverEl) {
@@ -1737,6 +1754,7 @@
       // #56: parent is the single owner of the pin state.
       pinOn = !!data.dpbPinState.on;
       if (floatRoot) floatRoot.classList.toggle("dpb-pin-off", !pinOn);
+      if (pinOn) setFloatFocusable(true);
       if (!pinOn) {
         clearHover();
         clearVisualSelection();

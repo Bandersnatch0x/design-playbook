@@ -256,6 +256,7 @@ eq(body.children[body.children.length - 1] === root1, true, "float root appended
 var root2 = ensureFloatRoot();
 eq(root2 === root1, true, "second call reuses the root");
 eq(created.length, 1, "second call appends nothing");
+eq(root1.inert, true, "a float root created while pin is off starts inert");
 
 // dpb-pin-off: the float root is pointer-passive while pin is off, both when
 // it is born unpinned and when a dpbPinState message flips the state.

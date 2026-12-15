@@ -419,8 +419,8 @@
   }
 
   // ---- the wire boundary (slice S6) ----
-  // The four shapes pin_bridge.js posts, each message carrying exactly one of
-  // them, become the four events the panel and the store take. This is the only
+  // The five shapes pin_bridge.js posts, each message carrying exactly one of
+  // them, become the five events the panel and the store take. This is the only
   // place the `dpbVisualEdit*` names appear: a rename on the wire stops here
   // instead of reaching the panel's arms and the store's guards. It is pure - it
   // reads no store state, so `hasAck` stays where the state is.
@@ -430,9 +430,9 @@
   function parseEvent(data) {
     if (!data) return null;
     // One shape per message, so the first match is the message. The order is the
-    // panel's: ready, then selection, then rejected, then change. A falsy shape
-    // is no message at all, the way the component's own `if (!change) return`
-    // read it.
+    // panel's: ready, then selection, then selection-cleared, then rejected,
+    // then change. A falsy shape is no message at all, the way the component's
+    // own `if (!change) return` read it.
     var response = data.dpbVisualEditReady;
     if (response) return { type: "ready", response: response };
     var selection = data.dpbVisualEditSelection;
@@ -440,6 +440,7 @@
       return { type: "selection", selection: selection,
         gesture: isGestureId(selection.requestId) };
     }
+    if (data.dpbVisualEditSelectionCleared) return { type: "selection-cleared" };
     var rejected = data.dpbVisualEditRejected;
     if (rejected) return { type: "rejected", requestId: rejected.requestId, code: rejected.code };
     var change = data.dpbVisualEditChange;
