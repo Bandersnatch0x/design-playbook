@@ -877,7 +877,19 @@ def test_bridge_supports_resize_and_move_messages(editor_page):
 
 
 def select_target_only(page):
-    page.frame_locator("iframe.dpb-proto-frame").locator("#panel-title").evaluate("el => el.click()")
+    from playwright.sync_api import expect
+
+    proto = page.frame_locator("iframe.dpb-proto-frame")
+    # The parent pushes dpbPinState into the frame with an async postMessage, so
+    # the frame can still be pin-off right after the annotate control reports
+    # aria-pressed. A click then lands while the bridge's pinOn is false and is
+    # swallowed, leaving no selection to render. An existing float layer mirrors
+    # the frame's pin state, so wait for it to leave pin-off before clicking.
+    float_root = proto.locator("#dpb-float-root")
+    if float_root.count():
+        expect(float_root).not_to_have_class(re.compile(r"\bdpb-pin-off\b"))
+        assert float_root.evaluate("el => el.inert") is False
+    proto.locator("#panel-title").evaluate("el => el.click()")
     page.keyboard.press("Escape")
     page.locator("#dpb-tab-visual").click()
     page.locator(".dpb-react-fields").wait_for()
