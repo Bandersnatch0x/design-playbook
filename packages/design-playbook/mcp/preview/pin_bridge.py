@@ -20,6 +20,26 @@ Cross-origin locate + numbered badges (#57, scheme A): the parent drives
 (duplicate-pick feedback) and {dpbPinAnchors:[{selector,n,comment}]} (in-
 frame numbered badges mirroring the same-origin float-notes) into the iframe.
 
+Parent-driven visual-edit commands: the parent sends {dpbVisualEdit:{type,...}}
+into the frame. The `select` command (select an element and show the in-frame
+overlay, plus the text toolbar for text-like elements via isTextElement) and
+the `open-color-picker` command (open the color picker for a color property)
+are honored only while pin is ON. Pin OFF is broader than preview: the parent
+sets pin ON only when the select tool is active in annotate mode and the scene
+gate allows it, so preview is the common case, while annotate with another
+tool or a blocked scene also pins off (only preview hides the parent
+inspector). In every pin-off state the bridge ignores `select` and
+`open-color-picker`: it selects nothing, shows no overlay or toolbar and opens
+no picker, so the float layer stays pointer-passive/inert. Pin-off gating and
+the cleared notification were added with #184/#186: every pin-off push clears
+the bridge's visual selection and posts {dpbVisualEditSelectionCleared:true},
+even when no element was selected, so the parent drops its stale selector; pin
+ON restores float-layer focusability (setFloatFocusable(true)), and the
+reviewer must select again. The other `dpbVisualEdit` types (`localize`,
+`ping`, `close-color-picker`, and the `set-style` / `resize` / `move` edit
+commands, which keep their scene-binding and epoch checks) are not gated by
+pin state.
+
 G5 safety contract (verified by test_browser_control.PinAnnotationBridgeTests):
   - the bridge only postMessages anchor DATA ({selector, tag}) — it never
     reads parent.document, parent.location, the token, or storage, and it

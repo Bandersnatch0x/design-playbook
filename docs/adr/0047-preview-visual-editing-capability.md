@@ -33,7 +33,9 @@ channel from the test host. That is removed by this decision, not authorized.
    the React editor (`control.react.js`, `control.css`, `control.html`,
    `i18n.py`) with the structured inspector, resize handles, drag move,
    magnetic alignment guides, floating text toolbar and color picker; the
-   in-frame bridge (`pin_bridge.py` and its extracted `pin_bridge.js`); the
+   in-frame bridge (`pin_bridge.py` and its extracted `pin_bridge.js`; the
+   module docstring documents the bridge message contract and its pin gating
+   of parent `select` and `open-color-picker` visual-edit commands); the
    read-only live-route observation (`live_route.py`); the batch normalization
    and provenance seam (`visual_batch.py`); and the WebMCP `preview_set_style`
    tool that routes an agent edit through the same bridge as an operator edit.
