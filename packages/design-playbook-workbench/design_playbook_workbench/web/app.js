@@ -4338,11 +4338,13 @@ function canvasPoint(event) {
 }
 
 let canvasGesture = null;
+let canvasGestureSerial = 0;
 
 function beginCanvasGesture(event) {
   if (event.button !== 0) return;
   const board = activeBoard();
   if (!board) return;
+  canvasGestureSerial += 1;
   const target = event.target.closest(".canvas-node");
   if (!target) {
     if (event.altKey) {
@@ -4702,6 +4704,7 @@ function canvasReadSnapshot() {
 
 function canvasViewMovedOn(snapshot) {
   return (
+    canvasGesture !== null ||
     snapshot.detailSeq !== (PANEL_READ_SEQ.get("canvas-detail") || 0) ||
     snapshot.editSerial !== state.canvasEditSerial ||
     snapshot.draftEpoch !== state.canvasDraftEpoch
@@ -4780,6 +4783,7 @@ async function loadCanvas(canvasId) {
   // 比这次详情读取更新。
   const editSerialAtStart = state.canvasEditSerial;
   const draftEpochAtStart = state.canvasDraftEpoch;
+  const gestureSerialAtStart = canvasGestureSerial;
   try {
     const payload = await api(
       ROUTES.canvas(project.projectId, canvasId)
@@ -4808,6 +4812,8 @@ async function loadCanvas(canvasId) {
       state.canvas.canvasId === canvasId &&
       (state.canvasEditSerial !== editSerialAtStart ||
         state.canvasDraftEpoch !== draftEpochAtStart ||
+        canvasGesture !== null ||
+        canvasGestureSerial !== gestureSerialAtStart ||
         canvasHasUnsavedEdits())
     ) {
       return;

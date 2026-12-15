@@ -2079,6 +2079,7 @@ class CanvasJourneyTest(unittest.TestCase):
               const node = document.querySelector(
                 '.canvas-node[data-node-id="' + nodeId + '"]');
               const viewport = document.querySelector('#canvas-viewport');
+              const saveState = document.querySelector('#canvas-save-state');
               return {
                 hitTag: hit ? hit.tagName : null,
                 hitClass: hit ? String(hit.className) : null,
@@ -2087,6 +2088,9 @@ class CanvasJourneyTest(unittest.TestCase):
                 nodeMarked: node ? node.__reused === true : null,
                 viewportScroll: viewport
                   ? [viewport.scrollLeft, viewport.scrollTop] : null,
+                saveState: saveState ? saveState.textContent : null,
+                selectedNodes: document.querySelectorAll(
+                  '.canvas-node[data-selected="true"]').length,
               };
             }""",
             [node_id, x, y],
@@ -2098,6 +2102,209 @@ class CanvasJourneyTest(unittest.TestCase):
             "after": {k: round(v, 1) for k, v in after.items()},
             **probe,
         }
+
+
+class CanvasDragDetailRaceTest(unittest.TestCase):
+    """A same-canvas detail reply landing mid-drag must not reset the drag.
+
+    reload_canvases() loads the selected canvas once, then select_option()
+    asks for it a second time. When that second reply arrives after a
+    pointermove has already changed the document, adopting it restores the
+    server layout under the open gesture, so pointerup sees zero movement.
+    The fetch wrapper holds exactly that second reply until the pointer has
+    moved, then releases it before pointerup.
+    """
+
+    DETAIL_GATE_JS = r"""
+    (() => {
+      const originalFetch = window.fetch;
+      const gate = { armed: false, held: 0, released: 0, parsed: 0, release: null };
+      window.__detailGate = gate;
+      window.fetch = function (input, init) {
+        const url = typeof input === "string" ? input : (input && input.url) || "";
+        const method = (init && init.method) || (input && input.method) || "GET";
+        const isDetail = method.toUpperCase() === "GET" &&
+          /\/canvases\/[^/?#]+$/.test(url);
+        if (gate.armed && isDetail) {
+          gate.armed = false;
+          gate.held += 1;
+          const args = arguments;
+          const receiver = this;
+          return new Promise((resolve, reject) => {
+            gate.release = () => {
+              gate.release = null;
+              gate.released += 1;
+              Promise.resolve(originalFetch.apply(receiver, args)).then(
+                (response) => {
+                  const readJson = response.json.bind(response);
+                  response.json = () => readJson().then((payload) => {
+                    gate.parsed += 1;
+                    return payload;
+                  });
+                  resolve(response);
+                },
+                reject
+              );
+            };
+          });
+        }
+        return originalFetch.apply(this, arguments);
+      };
+    })();
+    """
+
+    def setUp(self) -> None:
+        self.h = WorkbenchHarness(consume_bootstrap=False)
+        self.addCleanup(self.h.stop)
+        self.page = _BROWSER.new_page(viewport={"width": 1440, "height": 1200})
+        self.addCleanup(self.page.close)
+        self.page.add_init_script(self.DETAIL_GATE_JS)
+        directory = self.h.make_directory("canvas-drag-race")
+        (directory / "brand.md").write_text("# Brand\n", encoding="utf-8")
+        registered = self.h.register(directory, name="Design")
+        assert registered.status == 200, registered.text
+        self.project_id = registered.json["result"]["projectId"]
+        assert (
+            self.h.grant(self.project_id, ["read", "write"], expected_counter=0).status
+            == 200
+        )
+        imported = self.h.import_assets(self.project_id, ["brand.md"])
+        published = self.h.asset_action(
+            self.project_id, imported.json["result"]["asset"]["assetId"], "publish"
+        )
+        assert published.status == 200, published.text
+        self.page.goto(self.h.runtime.bootstrap_url)
+        expect(self.page.locator("#session-state")).to_contain_text("会话有效")
+        row_action(self.page, "canvas").click()
+        expect(self.page.locator("#canvas-panel")).to_be_visible()
+
+    def _reload_canvases(self, timeout: float = 60.0) -> None:
+        expect(self.page.locator("#canvas-scope")).not_to_be_empty()
+        self.page.click("#canvas-reload")
+        error = self.page.locator("#canvas-error")
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if error.is_visible():
+                raise AssertionError(f"canvas reload failed: {error.inner_text()}")
+            if self.page.locator("#canvas-select option").count() > 0:
+                return
+            self.page.wait_for_timeout(120)
+        raise AssertionError(
+            f"canvas reload produced neither a list nor an error in {timeout} s"
+        )
+
+    def test_a_detail_landing_mid_drag_does_not_reset_the_move(self) -> None:
+        document = {
+            "name": "满画布",
+            "boards": [
+                {
+                    "id": "b_full",
+                    "name": "满",
+                    "width": 1600,
+                    "height": 1200,
+                    "background": "",
+                    "nodes": [
+                        {
+                            "id": f"n{index + 1}",
+                            "type": "text",
+                            "children": [],
+                            "props": {"text": f"node {index + 1}"},
+                            "layout": {
+                                "x": 40 + (index % 10) * 110,
+                                "y": 40 + (index // 10) * 70,
+                                "width": 100,
+                                "height": 40,
+                                "z": index,
+                            },
+                        }
+                        for index in range(200)
+                    ],
+                    "flowEdges": [],
+                }
+            ],
+        }
+        created = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{self.project_id}/actions/canvases",
+            method="POST",
+            body={
+                "operation": {
+                    "operationId": "op_ui_drag_detail_race",
+                    "payload": {"action": "canvases"},
+                },
+                "name": "满画布",
+                "document": document,
+            },
+            token=self.h.token,
+            origin=self.h.runtime.origin,
+        )
+        self.assertEqual(created.status, 200, created.text)
+        canvas_id = created.json["result"]["canvas"]["canvasId"]
+        self._reload_canvases()
+        # The list reply's own loadCanvas painted the board; the select_option
+        # below issues the duplicate same-canvas detail read.
+        expect(self.page.locator(".canvas-node")).to_have_count(200)
+        self.page.evaluate("() => { window.__detailGate.armed = true; }")
+        self.page.select_option("#canvas-select", canvas_id)
+        self.page.wait_for_function("() => window.__detailGate.held >= 1", timeout=10_000)
+        marked = self.page.evaluate(
+            "() => { const all = document.querySelectorAll('.canvas-node');"
+            " for (const el of all) { el.__reused = true; } return all.length; }"
+        )
+        self.assertEqual(marked, 200)
+        node_id = self.page.locator(".canvas-node").first.get_attribute("data-node-id")
+        self.page.locator("#canvas-viewport").scroll_into_view_if_needed()
+        box = self.page.locator(f'.canvas-node[data-node-id="{node_id}"]').bounding_box()
+        assert box is not None
+        x = box["x"] + box["width"] / 3
+        y = box["y"] + box["height"] / 3
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.mouse.move(x + 30, y + 20)
+        # The held detail lands now, between pointermove and pointerup, while
+        # the document already carries the dragged layout.
+        self.page.evaluate("() => window.__detailGate.release()")
+        self.page.wait_for_function(
+            "() => window.__detailGate.parsed >= 1", timeout=10_000
+        )
+        self.page.mouse.up()
+        # Let the debounced save settle first: the local mirror applies the
+        # gesture's delta once on pointerup and the saved reply reconciles it.
+        self.page.wait_for_function(
+            "() => { const text = document.querySelector('#canvas-save-state')?.textContent || '';"
+            " return text !== '' && !text.includes('有未保存编辑') && !text.includes('保存中'); }",
+            timeout=15_000,
+        )
+        moved = self.page.locator(f'.canvas-node[data-node-id="{node_id}"]').bounding_box()
+        assert moved is not None
+        selected = self.page.evaluate(
+            "() => document.querySelectorAll('.canvas-node[data-selected=\"true\"]').length"
+        )
+        save_state = self.page.locator("#canvas-save-state").inner_text()
+        delta = moved["x"] - box["x"]
+        if abs(delta - 30) > 3 or selected != 1:
+            self.fail(
+                "drag did not land after the detail reply: "
+                + json.dumps(
+                    {
+                        "delta_x": round(delta, 1),
+                        "selected": selected,
+                        "saveState": save_state,
+                        "gate": self.page.evaluate(
+                            "() => ({held: window.__detailGate.held,"
+                            " released: window.__detailGate.released,"
+                            " parsed: window.__detailGate.parsed})"
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        expect(self.page.locator("#canvas-save-state")).to_have_text("已保存（服务已确认）")
+        survived = self.page.evaluate(
+            "() => Array.from(document.querySelectorAll('.canvas-node'))"
+            ".filter((el) => el.__reused === true).length"
+        )
+        self.assertEqual(survived, 200)
 
 
 class OrchestrationJourneyTest(unittest.TestCase):
