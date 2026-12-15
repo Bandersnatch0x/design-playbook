@@ -11,7 +11,10 @@ or `CSS`, so the harness below supplies all three.
 Deliberately absent: `isTextElement`, `updateOverlayPositions`,
 `syncToolbarState`, `beginManipulation` and the event/listener helpers. Their
 surface is computed-style interplay and event wiring that a fake DOM would only
-exercise as fake, so the browser suites keep owning them.
+exercise as fake, so the browser suites keep owning them. The one exception is
+the `dpbPinState` branch of the message listener: it is extracted on its own so
+the float-root `dpb-pin-off` toggle keeps a shipped-source assertion, with the
+selection-clearing helpers stubbed.
 """
 from __future__ import annotations
 
@@ -38,6 +41,9 @@ var guideV = null;
 var guideH = null;
 var floatRoot = null;
 var pinOn = false;
+
+function clearHover() {}
+function clearVisualSelection() {}
 
 var escapeCalls = 0;
 var CSS = { escape: function (value) {
@@ -251,6 +257,18 @@ var root2 = ensureFloatRoot();
 eq(root2 === root1, true, "second call reuses the root");
 eq(created.length, 1, "second call appends nothing");
 
+// dpb-pin-off: the float root is pointer-passive while pin is off, both when
+// it is born unpinned and when a dpbPinState message flips the state.
+eq(root1.classList.contains("dpb-pin-off"), true, "float root born unpinned carries dpb-pin-off");
+dpbPinStateMessage({ dpbPinState: { on: true } });
+eq(root1.classList.contains("dpb-pin-off"), false, "pin on removes dpb-pin-off");
+floatRoot = null;
+var rootPinned = ensureFloatRoot();
+eq(rootPinned.classList.contains("dpb-pin-off"), false, "float root born pinned omits dpb-pin-off");
+floatRoot = root1;
+dpbPinStateMessage({ dpbPinState: { on: false } });
+eq(root1.classList.contains("dpb-pin-off"), true, "pin off adds dpb-pin-off");
+
 // buildDrawBadge: the badge the shell and the bridge both draw. One shared
 // builder, so a drift in the clamp or the class name shows up here.
 document.createElementNS = function (ns, tag) {
@@ -288,6 +306,22 @@ def _extract(name: str, source: str) -> str:
     raise AssertionError(f"unterminated function {name}")
 
 
+PIN_STATE_MARKER = "if (data.dpbPinState) {"
+
+
+def _extract_branch(marker: str, source: str) -> str:
+    start = source.index(marker)
+    depth = 0
+    for i in range(source.index("{", start), len(source)):
+        if source[i] == "{":
+            depth += 1
+        elif source[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start:i + 1]
+    raise AssertionError(f"unterminated branch {marker}")
+
+
 def test_the_bridges_dom_bound_helpers_keep_their_contracts(tmp_path) -> None:
     node = shutil.which("node")
     if node is None:  # pragma: no cover - the repository requires node
@@ -306,7 +340,12 @@ def test_the_bridges_dom_bound_helpers_keep_their_contracts(tmp_path) -> None:
         # cssPath in the shipped file, outside the extracted function text).
         + "\nvar CAPTURE_STOP_IDS = ['dpb-preview-bar', 'dpb-float-root'];\n"
     )
-    extracted = preamble + "\n" + "\n".join(_extract(name, source) for name in DOM_HELPERS)
+    pin_state = _extract_branch(PIN_STATE_MARKER, source)
+    extracted = (
+        preamble + "\n"
+        + "\n".join(_extract(name, source) for name in DOM_HELPERS)
+        + "\nvar dpbPinStateMessage = function (data) {\n" + pin_state + "\n};\n"
+    )
     for name in DOM_HELPERS:
         assert "function " + name + "(" in extracted
     # node -e mangles multi-line payloads on some installs; run from a file.
