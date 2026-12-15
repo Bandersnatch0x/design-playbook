@@ -661,6 +661,24 @@ def test_preview_mode_clears_selection_overlay_and_restores_prototype_clicks(edi
     expect(other).to_have_attribute("data-clicks", "1")
     expect(other).to_have_attribute("data-prevented", "false")
 
+    # Defense in depth: even a residual visible overlay ignores pointer events
+    # while pin is off, so it cannot swallow clicks in preview.
+    overlay.evaluate("el => el.style.display = 'block'")
+    residual_hit = target.evaluate(
+        """el => {
+          const r = el.getBoundingClientRect();
+          const top = document.elementsFromPoint(
+            r.left + r.width / 2, r.top + r.height / 2)[0];
+          return top ? {id: top.id, cls: String(top.className || '')} : null;
+        }"""
+    )
+    assert residual_hit is not None and residual_hit["id"] == "pick-target", residual_hit
+    assert "dpb-move-body" not in residual_hit["cls"]
+    click_at(target)
+    expect(target).to_have_attribute("data-clicks", "2")
+    expect(target).to_have_attribute("data-prevented", "false")
+    overlay.evaluate("el => el.style.display = 'none'")
+
     # Back in annotate mode the same button can be selected and annotated.
     page.locator("#dpb-mode-annotate").click()
     expect(page.locator("#dpb-mode-annotate")).to_have_attribute("aria-pressed", "true")
@@ -669,7 +687,7 @@ def test_preview_mode_clears_selection_overlay_and_restores_prototype_clicks(edi
     expect(target).to_have_class(re.compile(r"\bdpb-visual-edit-selected\b"))
     expect(overlay).to_be_visible()
     expect(toolbar).to_be_visible()
-    assert target.evaluate("el => el.dataset.clicks") == "1"
+    assert target.evaluate("el => el.dataset.clicks") == "2"
     page.wait_for_selector("#dpb-anno-popover")
     page.fill("#dpb-anno-input", "note on picked button")
     page.keyboard.press("Enter")

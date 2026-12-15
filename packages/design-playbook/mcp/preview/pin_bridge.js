@@ -39,6 +39,7 @@
     ".dpb-move-body{position:absolute;inset:0;cursor:grab;pointer-events:auto;touch-action:none}" +
     ".dpb-move-body:active{cursor:grabbing}" +
     "#dpb-float-root{position:static;pointer-events:none}" +
+    "#dpb-float-root.dpb-pin-off,#dpb-float-root.dpb-pin-off *{pointer-events:none!important}" +
     "#dpb-dimension-hud{position:absolute;top:calc(100% + 10px);left:50%;transform:translateX(-50%);" +
     "padding:4px 8px;border-radius:4px;background:var(--dpb-frame-bar-field);color:var(--dpb-frame-white);white-space:nowrap;font:var(--dpb-text-xs)/1.4 system-ui}" +
     ".dpb-resize-handle:focus-visible,.dpb-move-body:focus-visible,#dpb-color-picker :focus-visible{" +
@@ -212,6 +213,7 @@
     if (!floatRoot) {
       floatRoot = document.createElement("div");
       floatRoot.id = "dpb-float-root";
+      floatRoot.classList.toggle("dpb-pin-off", !pinOn);
       (document.body || document.documentElement).appendChild(floatRoot);
     }
     return floatRoot;
@@ -1734,6 +1736,7 @@
     if (data.dpbPinState) {
       // #56: parent is the single owner of the pin state.
       pinOn = !!data.dpbPinState.on;
+      if (floatRoot) floatRoot.classList.toggle("dpb-pin-off", !pinOn);
       if (!pinOn) {
         clearHover();
         clearVisualSelection();
