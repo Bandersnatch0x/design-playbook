@@ -1475,6 +1475,9 @@ async function onRegister(event) {
 // 项目，正如总览所示。会话失效是例外：面板离场，但未保存的画布草稿是本页
 // 内存，不能被清理顺带当成“已保存”。`keepCanvasDraft` 把归属移出面板。
 function closeWorkspacePanels({ keepCanvasDraft = false } = {}) {
+  // 面板离场后手势没有下一步指针事件可等；先结束它，等在采用前的保存才能
+  // 重新校验归属而不是永远挂住。
+  cancelCanvasGesture();
   state.suspendedPanels.clear();
   for (const panel of workspacePanels()) {
     invalidatePanel(panel);
@@ -1609,6 +1612,9 @@ function canvasProjectWritable(project = state.canvasProject) {
 // 只有明确丢弃才释放草稿；会话失效为 `beforeunload` 保留它，项目切换则
 // 必须先等它结算。
 function releaseCanvasDraft() {
+  // 丢弃时手势已不属于任何草稿：结束它并解除等待，延后的采用会因代号变化
+  // 被丢弃，而不是落到别的画布。
+  cancelCanvasGesture();
   // 仍在途的请求会看到代号已变：它既不能回填命令，也不能用旧结果覆盖
   // 丢弃之后的页面状态。
   state.canvasDraftEpoch += 1;
@@ -3997,6 +4003,16 @@ async function flushCanvasQueue() {
       );
       if (draftEpoch !== state.canvasDraftEpoch) return false;
       if (!canvasTargetIsCurrent(project, canvas)) return false;
+      // 保存应答可以落在一次拖动中间：手势直接改内存文档，本次拖动的命令
+      // 要到 pointerup 才入队。此刻采用服务端文档会把进行中的布局改回已确认
+      // 状态，pointerup 再按手势起点算位移，就会丢失或与后续操作叠加。
+      // 等这次指针事务结束后再采用，让确认文档 + 队列（含刚入队的拖动命令）
+      // 恰好重放出一次位移。等待期间归属可能变化，解除后必须重查。
+      if (canvasGesture !== null) {
+        await waitForCanvasGestureEnd();
+        if (draftEpoch !== state.canvasDraftEpoch) return false;
+        if (!canvasTargetIsCurrent(project, canvas)) return false;
+      }
       failureNotes.clear(failure);
       adoptCanvasPayload(payload);
       setCanvasSaveState("saved");
@@ -4329,6 +4345,45 @@ function fitCanvasView() {
 
 // -- pointer gestures: one gesture is one transaction --------------------
 
+let canvasGesture = null;
+let canvasGestureSerial = 0;
+// 手势直接改内存文档，命令要到 pointerup 才入队。保存确认若在拖动期间采用
+// 服务端文档，就会把进行中的位移改写回已确认布局。等待方在采用前等这一次
+// 指针事务结束；pointerup、pointercancel、指针丢失和面板离场都会解除等待。
+let canvasGestureWait = null;
+let canvasGestureWaitResolve = null;
+
+function waitForCanvasGestureEnd() {
+  if (!canvasGesture) return Promise.resolve();
+  if (!canvasGestureWait) {
+    canvasGestureWait = new Promise((resolve) => {
+      canvasGestureWaitResolve = resolve;
+    });
+  }
+  return canvasGestureWait;
+}
+
+function releaseCanvasGestureWait() {
+  const resolve = canvasGestureWaitResolve;
+  canvasGestureWait = null;
+  canvasGestureWaitResolve = null;
+  if (resolve) resolve();
+}
+
+// 面板或草稿离场后没有下一次指针事件可以结束手势：显式结束它并解除等待，
+// 否则等在采用前的保存会一直挂住 canvasInFlight，挡住后续保存与切画布。
+function cancelCanvasGesture() {
+  if (!canvasGesture) {
+    releaseCanvasGestureWait();
+    return;
+  }
+  canvasGesture = null;
+  elements.canvasViewport.dataset.panning = "false";
+  const overlay = elements.canvasStage.querySelector(".canvas-box");
+  if (overlay) overlay.remove();
+  releaseCanvasGestureWait();
+}
+
 function canvasPoint(event) {
   const stage = elements.canvasStage.getBoundingClientRect();
   return {
@@ -4336,9 +4391,6 @@ function canvasPoint(event) {
     y: (event.clientY - stage.top) / state.canvasView.scale,
   };
 }
-
-let canvasGesture = null;
-let canvasGestureSerial = 0;
 
 function beginCanvasGesture(event) {
   if (event.button !== 0) return;
@@ -4455,6 +4507,15 @@ function endCanvasGesture(event) {
   const gesture = canvasGesture;
   canvasGesture = null;
   elements.canvasViewport.dataset.panning = "false";
+  try {
+    finishCanvasGesture(gesture, event);
+  } finally {
+    // 结束路径有多个早退：解放在采用前等待的保存，无论本次手势是否排队了命令。
+    releaseCanvasGestureWait();
+  }
+}
+
+function finishCanvasGesture(gesture, event) {
   const board = activeBoard();
   if (gesture.kind === "pan") return;
   if (gesture.kind === "box") {
@@ -5438,6 +5499,9 @@ elements.canvasViewport.addEventListener("pointerdown", beginCanvasGesture);
 elements.canvasViewport.addEventListener("pointermove", updateCanvasGesture);
 elements.canvasViewport.addEventListener("pointerup", endCanvasGesture);
 elements.canvasViewport.addEventListener("pointercancel", endCanvasGesture);
+// 指针捕获被动丢失（元素离场、浏览器取消）不会再有 pointerup：同样结束手势，
+// 让采用前的等待有解除路径。
+elements.canvasViewport.addEventListener("lostpointercapture", endCanvasGesture);
 elements.canvasPanel.addEventListener("keydown", canvasKeydown);
 elements.canvasViewport.addEventListener("wheel", (event) => {
   if (!event.ctrlKey) return;

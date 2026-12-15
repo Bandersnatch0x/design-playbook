@@ -2105,7 +2105,7 @@ class CanvasJourneyTest(unittest.TestCase):
 
 
 class CanvasDragDetailRaceTest(unittest.TestCase):
-    """A same-canvas detail reply landing mid-drag must not reset the drag.
+    """A same-canvas detail or save reply landing mid-drag must not reset it.
 
     reload_canvases() loads the selected canvas once, then select_option()
     asks for it a second time. When that second reply arrives after a
@@ -2113,6 +2113,11 @@ class CanvasDragDetailRaceTest(unittest.TestCase):
     server layout under the open gesture, so pointerup sees zero movement.
     The fetch wrapper holds exactly that second reply until the pointer has
     moved, then releases it before pointerup.
+
+    The commands reply has the same shape: a save started by an earlier
+    edit can land while a drag is open. The second gate holds that POST,
+    releases it between pointerdown and pointerup, and asserts the drag
+    still lands exactly once and later saves do not conflict.
     """
 
     DETAIL_GATE_JS = r"""
@@ -2126,6 +2131,44 @@ class CanvasDragDetailRaceTest(unittest.TestCase):
         const isDetail = method.toUpperCase() === "GET" &&
           /\/canvases\/[^/?#]+$/.test(url);
         if (gate.armed && isDetail) {
+          gate.armed = false;
+          gate.held += 1;
+          const args = arguments;
+          const receiver = this;
+          return new Promise((resolve, reject) => {
+            gate.release = () => {
+              gate.release = null;
+              gate.released += 1;
+              Promise.resolve(originalFetch.apply(receiver, args)).then(
+                (response) => {
+                  const readJson = response.json.bind(response);
+                  response.json = () => readJson().then((payload) => {
+                    gate.parsed += 1;
+                    return payload;
+                  });
+                  resolve(response);
+                },
+                reject
+              );
+            };
+          });
+        }
+        return originalFetch.apply(this, arguments);
+      };
+    })();
+    """
+
+    SAVE_GATE_JS = r"""
+    (() => {
+      const originalFetch = window.fetch;
+      const gate = { armed: false, held: 0, released: 0, parsed: 0, release: null };
+      window.__saveGate = gate;
+      window.fetch = function (input, init) {
+        const url = typeof input === "string" ? input : (input && input.url) || "";
+        const method = (init && init.method) || (input && input.method) || "GET";
+        const isSave = method.toUpperCase() === "POST" &&
+          /\/actions\/canvases\/[^/?#]+\/commands$/.test(url);
+        if (gate.armed && isSave) {
           gate.armed = false;
           gate.held += 1;
           const args = arguments;
@@ -2192,6 +2235,115 @@ class CanvasDragDetailRaceTest(unittest.TestCase):
         raise AssertionError(
             f"canvas reload produced neither a list nor an error in {timeout} s"
         )
+
+    def _server_document(self, canvas_id: str) -> dict:
+        response = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{self.project_id}/canvases/{canvas_id}",
+            token=self.h.token,
+        )
+        assert response.status == 200, response.text
+        return response.json["document"]
+
+    def _server_layout(self, canvas_id: str, node_id: str) -> dict:
+        for board in self._server_document(canvas_id)["boards"]:
+            for node in board["nodes"]:
+                if node["id"] == node_id:
+                    return node["layout"]
+        raise AssertionError(f"node {node_id} is absent from the server document")
+
+    def _wait_server_layout(self, canvas_id, node_id, predicate, label, timeout=30.0):
+        deadline = time.time() + timeout
+        last = None
+        while time.time() < deadline:
+            last = self._server_layout(canvas_id, node_id)
+            if predicate(last):
+                return last
+            self.page.wait_for_timeout(120)
+        self.fail(
+            f"timed out waiting for {label}: "
+            + json.dumps(last, ensure_ascii=False)
+        )
+
+    def _canvas_scale(self) -> float:
+        return self.page.evaluate(
+            """() => {
+              const value = getComputedStyle(
+                document.getElementById('canvas-stage')).transform;
+              return !value || value === 'none' ? 1 : new DOMMatrix(value).a;
+            }"""
+        )
+
+    def _create_save_race_canvas(self) -> tuple[str, str]:
+        document = {
+            "name": "保存竞态画布",
+            "boards": [
+                {
+                    "id": "b_save_race",
+                    "name": "竞态",
+                    "width": 1200,
+                    "height": 800,
+                    "background": "",
+                    "nodes": [
+                        {
+                            "id": "n_save_race",
+                            "type": "text",
+                            "children": [],
+                            "props": {"text": "拖动我"},
+                            "layout": {
+                                "x": 120,
+                                "y": 140,
+                                "width": 140,
+                                "height": 60,
+                                "z": 0,
+                            },
+                        },
+                        {
+                            "id": "n_save_race_peer",
+                            "type": "text",
+                            "children": [],
+                            "props": {"text": "邻居"},
+                            "layout": {
+                                "x": 520,
+                                "y": 140,
+                                "width": 140,
+                                "height": 60,
+                                "z": 1,
+                            },
+                        },
+                    ],
+                    "flowEdges": [],
+                }
+            ],
+        }
+        created = http_request(
+            self.h.runtime,
+            f"/api/v1/projects/{self.project_id}/actions/canvases",
+            method="POST",
+            body={
+                "operation": {
+                    "operationId": "op_ui_save_response_race",
+                    "payload": {"action": "canvases"},
+                },
+                "name": "保存竞态画布",
+                "document": document,
+            },
+            token=self.h.token,
+            origin=self.h.runtime.origin,
+        )
+        self.assertEqual(created.status, 200, created.text)
+        canvas_id = created.json["result"]["canvas"]["canvasId"]
+        self._reload_canvases()
+        expect(self.page.locator(".canvas-node")).to_have_count(2)
+        return canvas_id, "n_save_race"
+
+    def _expect_saved(self) -> None:
+        self.page.wait_for_function(
+            "() => (document.querySelector('#canvas-save-state')?.textContent || '')"
+            " === '已保存（服务已确认）'",
+            timeout=15_000,
+        )
+        self.assertNotIn("冲突", self.page.locator("#canvas-error").inner_text())
 
     def test_a_detail_landing_mid_drag_does_not_reset_the_move(self) -> None:
         document = {
@@ -2305,6 +2457,109 @@ class CanvasDragDetailRaceTest(unittest.TestCase):
             ".filter((el) => el.__reused === true).length"
         )
         self.assertEqual(survived, 200)
+
+    def test_a_save_reply_landing_mid_drag_does_not_reset_the_move(self) -> None:
+        self.page.evaluate(self.SAVE_GATE_JS)
+        canvas_id, node_id = self._create_save_race_canvas()
+        start = self._server_layout(canvas_id, node_id)
+        scale = self._canvas_scale()
+        node = self.page.locator(f'.canvas-node[data-node-id="{node_id}"]')
+        node.scroll_into_view_if_needed()
+        node.click()
+        # An earlier edit starts a save; its reply is held across the drag.
+        self.page.evaluate("() => { window.__saveGate.armed = true; }")
+        self.page.locator("#canvas-viewport").press("ArrowRight")
+        self.page.wait_for_function(
+            "() => window.__saveGate.held >= 1", timeout=10_000
+        )
+        box = node.bounding_box()
+        assert box is not None
+        x = box["x"] + box["width"] / 3
+        y = box["y"] + box["height"] / 3
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.mouse.move(x + 30, y + 20)
+        # The held reply lands now, between pointerdown and pointerup, while
+        # the document already carries the dragged layout.
+        self.page.evaluate("() => window.__saveGate.release()")
+        self.page.wait_for_function(
+            "() => window.__saveGate.parsed >= 1", timeout=10_000
+        )
+        self.page.mouse.up()
+        expected_x = start["x"] + 1 + 30 / scale
+        expected_y = start["y"] + 20 / scale
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - expected_x) < 0.6
+            and abs(layout["y"] - expected_y) < 0.6,
+            "the drag landing exactly once after the save reply",
+        )
+        self._expect_saved()
+        moved = node.bounding_box()
+        assert moved is not None
+        self.assertAlmostEqual(moved["x"] - box["x"], 30, delta=3)
+        self.assertAlmostEqual(moved["y"] - box["y"], 20, delta=3)
+
+        # The adopted counter is fresh: the next drag saves instead of 409ing.
+        box = node.bounding_box()
+        assert box is not None
+        x = box["x"] + box["width"] / 3
+        y = box["y"] + box["height"] / 3
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.mouse.move(x - 15, y)
+        self.page.mouse.up()
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - (expected_x - 15 / scale)) < 0.6,
+            "the follow-up drag",
+        )
+        self._expect_saved()
+
+    def test_a_save_reply_landing_during_a_zero_move_gesture_still_adopts(self) -> None:
+        self.page.evaluate(self.SAVE_GATE_JS)
+        canvas_id, node_id = self._create_save_race_canvas()
+        start = self._server_layout(canvas_id, node_id)
+        node = self.page.locator(f'.canvas-node[data-node-id="{node_id}"]')
+        node.scroll_into_view_if_needed()
+        node.click()
+        self.page.evaluate("() => { window.__saveGate.armed = true; }")
+        self.page.locator("#canvas-viewport").press("ArrowRight")
+        self.page.wait_for_function(
+            "() => window.__saveGate.held >= 1", timeout=10_000
+        )
+        box = node.bounding_box()
+        assert box is not None
+        x = box["x"] + box["width"] / 3
+        y = box["y"] + box["height"] / 3
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.evaluate("() => window.__saveGate.release()")
+        self.page.wait_for_function(
+            "() => window.__saveGate.parsed >= 1", timeout=10_000
+        )
+        # No movement: the gesture queues no command, and the held reply must
+        # still be adopted once the pointer is released.
+        self.page.mouse.up()
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - (start["x"] + 1)) < 0.2
+            and abs(layout["y"] - start["y"]) < 0.2,
+            "the confirmed keyboard move",
+        )
+        self._expect_saved()
+        # The adopted counter allows the next edit to save normally.
+        self.page.locator("#canvas-viewport").press("ArrowRight")
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - (start["x"] + 2)) < 0.2,
+            "the follow-up keyboard move",
+        )
+        self._expect_saved()
 
 
 class OrchestrationJourneyTest(unittest.TestCase):
