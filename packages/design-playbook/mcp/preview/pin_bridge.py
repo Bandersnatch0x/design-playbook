@@ -20,6 +20,20 @@ Cross-origin locate + numbered badges (#57, scheme A): the parent drives
 (duplicate-pick feedback) and {dpbPinAnchors:[{selector,n,comment}]} (in-
 frame numbered badges mirroring the same-origin float-notes) into the iframe.
 
+Parent-driven visual-edit commands (#184, #186): the parent sends
+{dpbVisualEdit:{type,...}} into the frame. The `select` command (select an
+element and show the in-frame overlay and text toolbar) and the
+`open-color-picker` command (open the color picker for a color property) are
+honored only while pin is ON (annotate mode). While pin is OFF (preview) the
+bridge ignores both: it selects nothing, shows no overlay and opens no picker,
+so the float layer stays pointer-passive/inert while the parent inspector is
+hidden in preview. Turning pin OFF also clears the bridge's visual selection
+and posts {dpbVisualEditSelectionCleared:true} to the parent, so the reviewer
+must select again after pin returns ON. The other `dpbVisualEdit` types
+(`localize`, `ping`, `close-color-picker`, and the `set-style` / `resize` /
+`move` edit commands, which keep their scene-binding and epoch checks) are
+not gated by pin state.
+
 G5 safety contract (verified by test_browser_control.PinAnnotationBridgeTests):
   - the bridge only postMessages anchor DATA ({selector, tag}) — it never
     reads parent.document, parent.location, the token, or storage, and it
