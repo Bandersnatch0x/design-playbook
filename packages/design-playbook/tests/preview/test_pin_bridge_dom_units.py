@@ -37,6 +37,7 @@ CHECKS = r"""
 var guideV = null;
 var guideH = null;
 var floatRoot = null;
+var pinOn = false;
 
 var escapeCalls = 0;
 var CSS = { escape: function (value) {
@@ -52,13 +53,26 @@ function styleWith(values) {
   return style;
 }
 
+function makeClassList(initial) {
+  var names = (initial || []).slice();
+  names.add = function (name) { if (this.indexOf(name) < 0) this.push(name); };
+  names.remove = function (name) { var i = this.indexOf(name); if (i >= 0) this.splice(i, 1); };
+  names.contains = function (name) { return this.indexOf(name) >= 0; };
+  names.toggle = function (name, force) {
+    var next = force === undefined ? !this.contains(name) : !!force;
+    if (next) this.add(name); else this.remove(name);
+    return next;
+  };
+  return names;
+}
+
 function makeElement(tagName, opts) {
   opts = opts || {};
   return {
     nodeType: 1,
     tagName: tagName,
     id: opts.id || "",
-    classList: opts.classes || [],
+    classList: makeClassList(opts.classes),
     children: [],
     parentElement: null,
     style: opts.style || styleWith(null),

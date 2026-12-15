@@ -39,6 +39,7 @@
     ".dpb-move-body{position:absolute;inset:0;cursor:grab;pointer-events:auto;touch-action:none}" +
     ".dpb-move-body:active{cursor:grabbing}" +
     "#dpb-float-root{position:static;pointer-events:none}" +
+    "#dpb-float-root.dpb-pin-off,#dpb-float-root.dpb-pin-off *{pointer-events:none!important}" +
     "#dpb-dimension-hud{position:absolute;top:calc(100% + 10px);left:50%;transform:translateX(-50%);" +
     "padding:4px 8px;border-radius:4px;background:var(--dpb-frame-bar-field);color:var(--dpb-frame-white);white-space:nowrap;font:var(--dpb-text-xs)/1.4 system-ui}" +
     ".dpb-resize-handle:focus-visible,.dpb-move-body:focus-visible,#dpb-color-picker :focus-visible{" +
@@ -212,6 +213,7 @@
     if (!floatRoot) {
       floatRoot = document.createElement("div");
       floatRoot.id = "dpb-float-root";
+      floatRoot.classList.toggle("dpb-pin-off", !pinOn);
       (document.body || document.documentElement).appendChild(floatRoot);
     }
     return floatRoot;
@@ -383,7 +385,7 @@
     control.setAttribute("aria-valuemin", "0");
     control.setAttribute("aria-valuenow", "0");
     control.addEventListener("keydown", function (e) {
-      if (!visualSelectedEl || !/^Arrow(Left|Right|Up|Down)$/.test(e.key)) return;
+      if (!pinOn || !visualSelectedEl || !/^Arrow(Left|Right|Up|Down)$/.test(e.key)) return;
       e.preventDefault(); e.stopPropagation();
       var step = e.shiftKey ? 10 : 1;
       var dx = e.key === "ArrowRight" ? step : e.key === "ArrowLeft" ? -step : 0;
@@ -392,7 +394,7 @@
       gesture.update(dx, dy); gesture.finish(false);
     });
     control.addEventListener("pointerdown", function (e) {
-      if (!visualSelectedEl || e.button !== 0) return;
+      if (!pinOn || !visualSelectedEl || e.button !== 0) return;
       e.preventDefault(); e.stopPropagation(); control.focus();
       control.setPointerCapture(e.pointerId);
       var gesture = beginManipulation(visualSelectedEl, handle);
@@ -428,7 +430,7 @@
 
   function setupToolbarActions(btnB, btnI, btnU, btnS, selectSize, colorBtn, colorPickerEl) {
     function applyStyleChange(prop, val) {
-      if (!visualSelectedEl) return;
+      if (!pinOn || !visualSelectedEl) return;
       var el = visualSelectedEl;
       if (!CSS.supports(prop, val)) return;
       var changes = inlineValues(el, [prop]);
@@ -438,7 +440,7 @@
 
     btnB.addEventListener("click", function (e) {
       e.stopPropagation();
-      if (!visualSelectedEl) return;
+      if (!pinOn || !visualSelectedEl) return;
       var computed = window.getComputedStyle(visualSelectedEl);
       var isBold = (computed.fontWeight >= 600 || visualSelectedEl.style.fontWeight === "bold" || visualSelectedEl.style.fontWeight === "700");
       var next = isBold ? "normal" : "bold";
@@ -448,7 +450,7 @@
 
     btnI.addEventListener("click", function (e) {
       e.stopPropagation();
-      if (!visualSelectedEl) return;
+      if (!pinOn || !visualSelectedEl) return;
       var computed = window.getComputedStyle(visualSelectedEl);
       var isItalic = (computed.fontStyle === "italic" || visualSelectedEl.style.fontStyle === "italic");
       var next = isItalic ? "normal" : "italic";
@@ -458,7 +460,7 @@
 
     btnU.addEventListener("click", function (e) {
       e.stopPropagation();
-      if (!visualSelectedEl) return;
+      if (!pinOn || !visualSelectedEl) return;
       var computed = window.getComputedStyle(visualSelectedEl);
       var hasU = (computed.textDecorationLine.indexOf("underline") >= 0 || (visualSelectedEl.style.textDecoration || "").indexOf("underline") >= 0);
       var next = hasU ? "none" : "underline";
@@ -468,7 +470,7 @@
 
     btnS.addEventListener("click", function (e) {
       e.stopPropagation();
-      if (!visualSelectedEl) return;
+      if (!pinOn || !visualSelectedEl) return;
       var computed = window.getComputedStyle(visualSelectedEl);
       var hasS = (computed.textDecorationLine.indexOf("line-through") >= 0 || (visualSelectedEl.style.textDecoration || "").indexOf("line-through") >= 0);
       var next = hasS ? "none" : "line-through";
@@ -477,7 +479,7 @@
     });
 
     selectSize.addEventListener("change", function (e) {
-      if (!visualSelectedEl) return;
+      if (!pinOn || !visualSelectedEl) return;
       applyStyleChange("font-size", e.target.value + "px");
     });
 
@@ -534,13 +536,13 @@
       return alpha === 1 ? hex : "rgba(" + rgb.join(", ") + ", " + Number(alpha.toFixed(3)) + ")";
     }
     function previewColor() {
-      if (!colorTarget) return;
+      if (!pinOn || !colorTarget) return;
       if (!colorDraft) colorDraft = inlineValues(colorTarget, [property]);
       colorTarget.style.setProperty(property, refreshColor());
       syncToolbarState(colorTarget);
     }
     function commitColor() {
-      if (!colorDraft) return;
+      if (!pinOn || !colorDraft) return;
       var changes = colorDraft; colorDraft = null;
       finishVisualChange(colorTarget, changes);
     }
@@ -551,6 +553,7 @@
       if (restoreFocus && opener) opener.focus();
     };
     openColorPicker = function (nextProperty, source) {
+      if (!pinOn) return;
       closeColorPicker(false);
       colorTarget = visualSelectedEl; property = nextProperty; opener = source;
       readColor(getComputedStyle(colorTarget).getPropertyValue(property)); refreshColor();
@@ -565,6 +568,7 @@
     };
     colorBtn.addEventListener("click", function (e) {
       e.stopPropagation();
+      if (!pinOn) return;
       if (colorPickerEl.classList.contains("is-open")) closeColorPicker(false);
       else openColorPicker("color", colorBtn);
     });
@@ -850,6 +854,17 @@
       selector: selector, tag: el.tagName.toLowerCase(), textEditable: isTextElement(el),
       style: visualStyleSnapshot(el), inlineStyle: el.style.cssText, replay: !!replay, requestId: requestId
     } }, "*");
+  }
+  function clearVisualSelection() {
+    if (visualSelectedEl) {
+      visualSelectedEl.classList.remove("dpb-visual-edit-selected");
+      visualSelectedEl = null;
+    }
+    if (closeColorPicker) closeColorPicker(false);
+    if (overlayEl) overlayEl.style.display = "none";
+    if (toolbarEl) toolbarEl.style.display = "none";
+    if (dimensionHud) dimensionHud.style.display = "none";
+    hideGuides();
   }
   function clearHover() {
     if (hoverEl) {
@@ -1721,7 +1736,11 @@
     if (data.dpbPinState) {
       // #56: parent is the single owner of the pin state.
       pinOn = !!data.dpbPinState.on;
-      if (!pinOn) clearHover();
+      if (floatRoot) floatRoot.classList.toggle("dpb-pin-off", !pinOn);
+      if (!pinOn) {
+        clearHover();
+        clearVisualSelection();
+      }
       return;
     }
     if (data.dpbVisualEdit) {
@@ -1737,12 +1756,14 @@
         return;
       }
       if (edit.type === "select") {
+        if (!pinOn) return;
         var selected = findEl(String(edit.selector || ""));
         if (selected) reportVisualSelection(selected, !!edit.replay);
         return;
       }
       if (edit.type === "close-color-picker") { if (closeColorPicker) closeColorPicker(false); return; }
       if (edit.type === "open-color-picker") {
+        if (!pinOn) return;
         var colorTarget = findEl(String(edit.selector || ""));
         if (colorTarget && ["color", "background-color", "border-color"].indexOf(edit.property) >= 0) {
           if (visualSelectedEl !== colorTarget) reportVisualSelection(colorTarget, false);
