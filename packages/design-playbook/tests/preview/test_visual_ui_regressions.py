@@ -575,6 +575,111 @@ def test_selection_overlay_resize_handle_drag(editor_page):
     expect(count).not_to_have_text("0")
 
 
+def test_preview_mode_clears_selection_overlay_and_restores_prototype_clicks(editor_page):
+    """Switching to preview clears the visual selection and its overlay.
+
+    Regression: a button selected in annotate mode stayed under the overlay's
+    pointer-events:auto move body in preview, so the button swallowed clicks
+    and its inline onclick never ran.
+    """
+    from playwright.sync_api import expect
+
+    page = editor_page
+    proto = page.frame_locator("iframe.dpb-proto-frame")
+    proto.locator("body").evaluate(
+        """body => {
+          const make = (id, label) => {
+            const button = document.createElement('button');
+            button.id = id;
+            button.type = 'button';
+            button.textContent = label;
+            button.style.cssText = 'display:block;margin:12px 0;padding:8px 16px';
+            button.onclick = () => {
+              button.dataset.clicks = String(Number(button.dataset.clicks || '0') + 1);
+            };
+            button.addEventListener('click', e => {
+              button.dataset.prevented = String(e.defaultPrevented);
+            });
+            body.appendChild(button);
+          };
+          make('pick-target', 'Pick me');
+          make('other-target', 'Other');
+        }"""
+    )
+    target = proto.locator("#pick-target")
+    other = proto.locator("#other-target")
+
+    def click_at(locator):
+        box = locator.bounding_box()
+        assert box is not None
+        page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+
+    # Annotate + select boots with pin on: the click selects the button and is
+    # intercepted before the prototype's own handler (#56).
+    click_at(target)
+    expect(target).to_have_class(re.compile(r"\bdpb-visual-edit-selected\b"))
+    overlay = proto.locator("#dpb-selection-overlay")
+    toolbar = proto.locator("#dpb-text-toolbar")
+    expect(overlay).to_be_visible()
+    expect(toolbar).to_be_visible()
+    assert target.evaluate("el => el.dataset.clicks || '0'") == "0"
+    page.keyboard.press("Escape")
+    expect(page.locator("#dpb-anno-popover")).to_be_hidden()
+    proto.locator(".dpb-tb-color-btn").click()
+    picker = proto.locator("#dpb-color-picker")
+    expect(picker).to_have_class(re.compile(r"\bis-open\b"))
+
+    # Switching to preview clears selection state and every floating surface.
+    page.locator("#dpb-mode-preview").click()
+    expect(page.locator("#dpb-mode-preview")).to_have_attribute("aria-pressed", "true")
+    expect(overlay).to_be_hidden()
+    expect(toolbar).to_be_hidden()
+    expect(picker).not_to_have_class(re.compile(r"\bis-open\b"))
+    assert target.evaluate(
+        "el => el.classList.contains('dpb-visual-edit-selected')") is False
+
+    hit = target.evaluate(
+        """el => {
+          const r = el.getBoundingClientRect();
+          const top = document.elementsFromPoint(
+            r.left + r.width / 2, r.top + r.height / 2)[0];
+          return top ? {id: top.id, cls: String(top.className || '')} : null;
+        }"""
+    )
+    assert hit is not None and hit["id"] == "pick-target", hit
+    assert "dpb-move-body" not in hit["cls"]
+    assert "dpb-selection-overlay" not in hit["cls"]
+
+    # The previously selected button now receives a real click: its inline
+    # onclick runs and nothing cancels the event.
+    click_at(target)
+    expect(target).to_have_attribute("data-clicks", "1")
+    expect(target).to_have_attribute("data-prevented", "false")
+
+    # A button that was never selected keeps working too.
+    click_at(other)
+    expect(other).to_have_attribute("data-clicks", "1")
+    expect(other).to_have_attribute("data-prevented", "false")
+
+    # Back in annotate mode the same button can be selected and annotated.
+    page.locator("#dpb-mode-annotate").click()
+    expect(page.locator("#dpb-mode-annotate")).to_have_attribute("aria-pressed", "true")
+    page.wait_for_timeout(200)
+    click_at(target)
+    expect(target).to_have_class(re.compile(r"\bdpb-visual-edit-selected\b"))
+    expect(overlay).to_be_visible()
+    expect(toolbar).to_be_visible()
+    assert target.evaluate("el => el.dataset.clicks") == "1"
+    page.wait_for_selector("#dpb-anno-popover")
+    page.fill("#dpb-anno-input", "note on picked button")
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(300)
+    anchors = page.evaluate(
+        "() => JSON.parse(document.getElementById('dpb-anchors-json').value || '[]')"
+    )
+    assert [a.get("selector") for a in anchors] == ["#pick-target"]
+
+
 def test_alignment_guide_visibility(editor_page):
     from playwright.sync_api import expect
 
