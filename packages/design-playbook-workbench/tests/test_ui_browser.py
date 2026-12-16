@@ -2199,13 +2199,43 @@ class CanvasDragDetailRaceTest(unittest.TestCase):
     UNDO_GATE_JS = r"""
     (() => {
       const originalFetch = window.fetch;
-      const gate = { armed: false, held: 0, released: 0, parsed: 0, release: null };
+      const gate = {
+        armed: false, held: 0, released: 0, parsed: 0, release: null,
+        starts: 0, active: 0, maxActive: 0, trace: [],
+      };
       window.__undoGate = gate;
       window.fetch = function (input, init) {
         const url = typeof input === "string" ? input : (input && input.url) || "";
         const method = (init && init.method) || (input && input.method) || "GET";
         const isUndo = method.toUpperCase() === "POST" &&
           /\/actions\/canvases\/[^/?#]+\/undo$/.test(url);
+        if (isUndo) {
+          gate.starts += 1;
+          gate.active += 1;
+          if (gate.active > gate.maxActive) gate.maxActive = gate.active;
+          const target = window.__undoGateTraceNode
+            ? document.querySelector(
+                '.canvas-node[data-node-id="' + window.__undoGateTraceNode + '"]'
+              )
+            : null;
+          gate.trace.push({
+            order: gate.starts,
+            left: target ? target.style.left : null,
+          });
+        }
+        const track = (promise) => {
+          if (!isUndo) return promise;
+          return promise.then(
+            (response) => {
+              gate.active -= 1;
+              return response;
+            },
+            (error) => {
+              gate.active -= 1;
+              throw error;
+            }
+          );
+        };
         if (gate.armed && isUndo) {
           gate.armed = false;
           gate.held += 1;
@@ -2222,14 +2252,18 @@ class CanvasDragDetailRaceTest(unittest.TestCase):
                     gate.parsed += 1;
                     return payload;
                   });
+                  gate.active -= 1;
                   resolve(response);
                 },
-                reject
+                (error) => {
+                  gate.active -= 1;
+                  reject(error);
+                }
               );
             };
           });
         }
-        return originalFetch.apply(this, arguments);
+        return track(originalFetch.apply(this, arguments));
       };
     })();
     """
@@ -2670,6 +2704,310 @@ class CanvasDragDetailRaceTest(unittest.TestCase):
             "the follow-up move after undo",
         )
         self._expect_saved()
+
+    def test_reentrant_undo_clicks_serialize_behind_an_inflight_undo(self) -> None:
+        self.page.evaluate(self.UNDO_GATE_JS)
+        canvas_id, node_id = self._create_save_race_canvas()
+        start = self._server_layout(canvas_id, node_id)
+        self.page.evaluate(
+            "(nodeId) => { window.__undoGateTraceNode = nodeId; }", node_id
+        )
+        node = self.page.locator(f'.canvas-node[data-node-id="{node_id}"]')
+        node.scroll_into_view_if_needed()
+        node.click()
+        for step in range(1, 4):
+            self.page.locator("#canvas-viewport").press("ArrowRight")
+            self._wait_server_layout(
+                canvas_id,
+                node_id,
+                lambda layout, step=step: abs(
+                    layout["x"] - (start["x"] + step)
+                ) < 0.2,
+                f"the keyboard move {step} before undo",
+            )
+            self._expect_saved()
+
+        self.page.evaluate("() => { window.__undoGate.armed = true; }")
+        # First undo starts from the keyboard, so the button is not marked
+        # busy and remains clickable while the reply is held.
+        self.page.locator("#canvas-viewport").press("Control+z")
+        self.page.wait_for_function(
+            "() => window.__undoGate.held >= 1", timeout=10_000
+        )
+        # While the first undo reply is held, a second button click and a
+        # Ctrl+Z both arrive: neither may issue a concurrent undo request.
+        self.page.click("#canvas-undo")
+        self.page.locator("#canvas-viewport").press("Control+z")
+        self.page.wait_for_timeout(300)
+        while_held = self.page.evaluate(
+            """() => ({
+              starts: window.__undoGate.starts,
+              maxActive: window.__undoGate.maxActive,
+              held: window.__undoGate.held,
+              trace: window.__undoGate.trace,
+            })"""
+        )
+        self.assertEqual(while_held["starts"], 1, while_held)
+        self.assertEqual(while_held["maxActive"], 1, while_held)
+
+        self.page.evaluate("() => window.__undoGate.release()")
+        self.page.wait_for_function(
+            "() => window.__undoGate.parsed >= 1", timeout=10_000
+        )
+        self.page.wait_for_function(
+            """([nodeId, x]) => {
+              const el = document.querySelector(
+                '.canvas-node[data-node-id="' + nodeId + '"]'
+              );
+              return el && Math.abs(parseFloat(el.style.left) - x) < 0.2 &&
+                (document.querySelector('#canvas-save-state')?.textContent || '')
+                  === '已保存（服务已确认）';
+            }""",
+            arg=[node_id, start["x"]],
+            timeout=15_000,
+        )
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - start["x"]) < 0.2
+            and abs(layout["y"] - start["y"]) < 0.2,
+            "all three serialized undos",
+        )
+        self._expect_saved()
+        final = self.page.evaluate(
+            """() => ({
+              starts: window.__undoGate.starts,
+              maxActive: window.__undoGate.maxActive,
+              trace: window.__undoGate.trace,
+            })"""
+        )
+        self.assertEqual(final["starts"], 3, final)
+        self.assertEqual(final["maxActive"], 1, final)
+        # Each follow-up request started only after the previous reply was
+        # adopted: the local node already shows the adopted earlier undo.
+        lefts = [
+            float(entry["left"].removesuffix("px"))
+            for entry in final["trace"]
+        ]
+        self.assertEqual(
+            lefts,
+            [start["x"] + 3, start["x"] + 2, start["x"] + 1],
+        )
+        self.assertNotIn("冲突", self.page.locator("#canvas-error").inner_text())
+
+    def test_an_undo_button_clicked_during_a_drag_waits_and_lands(self) -> None:
+        self.page.evaluate(self.UNDO_GATE_JS)
+        canvas_id, node_id = self._create_save_race_canvas()
+        start = self._server_layout(canvas_id, node_id)
+        scale = self._canvas_scale()
+        node = self.page.locator(f'.canvas-node[data-node-id="{node_id}"]')
+        node.scroll_into_view_if_needed()
+        node.click()
+        self.page.locator("#canvas-viewport").press("ArrowRight")
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - (start["x"] + 1)) < 0.2,
+            "the keyboard move before undo",
+        )
+        self._expect_saved()
+
+        self.page.evaluate("() => { window.__undoGate.armed = true; }")
+        box = node.bounding_box()
+        assert box is not None
+        x = box["x"] + box["width"] / 3
+        y = box["y"] + box["height"] / 3
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.mouse.move(x + 30, y + 20)
+        # The undo button is pressed while the pointer still holds the drag.
+        self.page.locator("#canvas-undo").dispatch_event("click")
+        self.page.wait_for_function(
+            "() => window.__undoGate.held >= 1", timeout=10_000
+        )
+        self.page.evaluate("() => window.__undoGate.release()")
+        self.page.wait_for_function(
+            "() => window.__undoGate.parsed >= 1", timeout=10_000
+        )
+        self.page.mouse.up()
+
+        expected_x = start["x"] + 30 / scale
+        expected_y = start["y"] + 20 / scale
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - expected_x) < 0.6
+            and abs(layout["y"] - expected_y) < 0.6,
+            "the undo and the drag each applied once after the button undo",
+        )
+        self._expect_saved()
+        moved = node.bounding_box()
+        assert moved is not None
+        self.assertAlmostEqual(moved["x"] - box["x"], 30, delta=3)
+        self.assertAlmostEqual(moved["y"] - box["y"], 20, delta=3)
+
+        # The adopted counter and history are fresh: a follow-up undo and move
+        # save instead of conflicting.
+        self.page.click("#canvas-undo")
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - start["x"]) < 0.6
+            and abs(layout["y"] - start["y"]) < 0.6,
+            "undo after the drag",
+        )
+        self.page.locator("#canvas-viewport").press("ArrowRight")
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - (start["x"] + 1)) < 0.6
+            and abs(layout["y"] - start["y"]) < 0.6,
+            "the follow-up move after undo",
+        )
+        self._expect_saved()
+        self.assertNotIn("冲突", self.page.locator("#canvas-error").inner_text())
+
+    def test_a_resize_handle_without_a_selected_node_releases_gesture_waiters(
+        self,
+    ) -> None:
+        self.page.evaluate(self.UNDO_GATE_JS)
+        canvas_id, node_id = self._create_save_race_canvas()
+        start = self._server_layout(canvas_id, node_id)
+        node = self.page.locator(f'.canvas-node[data-node-id="{node_id}"]')
+        node.scroll_into_view_if_needed()
+        node.click()
+        self.page.locator("#canvas-viewport").press("ArrowRight")
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - (start["x"] + 1)) < 0.2,
+            "the keyboard move before the gesture",
+        )
+        self._expect_saved()
+
+        self.page.evaluate("() => { window.__undoGate.armed = true; }")
+        box = node.bounding_box()
+        assert box is not None
+        x = box["x"] + box["width"] / 3
+        y = box["y"] + box["height"] / 3
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.mouse.move(x + 30, y + 20)
+        self.page.locator("#canvas-undo").dispatch_event("click")
+        self.page.wait_for_function(
+            "() => window.__undoGate.held >= 1", timeout=10_000
+        )
+        self.page.evaluate("() => window.__undoGate.release()")
+        self.page.wait_for_function(
+            "() => window.__undoGate.parsed >= 1", timeout=10_000
+        )
+        # The undo reply waits for the open drag; the dragged layout stays local.
+        self.page.wait_for_timeout(150)
+        dragged_left = float(
+            node.evaluate("(el) => el.style.left").removesuffix("px")
+        )
+        self.assertGreater(dragged_left, start["x"] + 1)
+
+        # A resize handle whose node is not in the board selects nothing and
+        # must not leave the pending undo waiter hanging.
+        self.page.evaluate(
+            """() => {
+              const viewport = document.getElementById('canvas-viewport');
+              const ghost = document.createElement('div');
+              ghost.className = 'canvas-node';
+              ghost.dataset.nodeId = '__ghost__';
+              const handle = document.createElement('span');
+              handle.className = 'canvas-resize-handle';
+              ghost.appendChild(handle);
+              viewport.appendChild(ghost);
+              const init = { button: 0, bubbles: true, cancelable: true,
+                pointerId: 99, clientX: 5, clientY: 5 };
+              handle.dispatchEvent(new PointerEvent('pointerdown', init));
+              viewport.dispatchEvent(new PointerEvent('pointerup', init));
+              ghost.remove();
+            }"""
+        )
+        self.page.wait_for_function(
+            """([nodeId, x]) => {
+              const el = document.querySelector(
+                '.canvas-node[data-node-id="' + nodeId + '"]'
+              );
+              return el && Math.abs(parseFloat(el.style.left) - x) < 0.2 &&
+                (document.querySelector('#canvas-save-state')?.textContent || '')
+                  === '已保存（服务已确认）';
+            }""",
+            arg=[node_id, start["x"]],
+            timeout=15_000,
+        )
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - start["x"]) < 0.2
+            and abs(layout["y"] - start["y"]) < 0.2,
+            "the undo reply adopted after the waiter was released",
+        )
+        self.page.mouse.up()
+        self._expect_saved()
+
+        # The page is not stuck: a fresh edit still saves normally.
+        node.click()
+        self.page.locator("#canvas-viewport").press("ArrowRight")
+        self._wait_server_layout(
+            canvas_id,
+            node_id,
+            lambda layout: abs(layout["x"] - (start["x"] + 1)) < 0.2
+            and abs(layout["y"] - start["y"]) < 0.2,
+            "the edit after the released waiter",
+        )
+        self._expect_saved()
+
+    def test_session_failure_cancels_an_open_drag_without_queueing_it(
+        self,
+    ) -> None:
+        canvas_id, node_id = self._create_save_race_canvas()
+        start = self._server_layout(canvas_id, node_id)
+        node = self.page.locator(f'.canvas-node[data-node-id="{node_id}"]')
+        node.scroll_into_view_if_needed()
+        node.click()
+        box = node.bounding_box()
+        assert box is not None
+        x = box["x"] + box["width"] / 3
+        y = box["y"] + box["height"] / 3
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.mouse.move(x + 30, y + 20)
+        dragged_left = float(
+            node.evaluate("(el) => el.style.left").removesuffix("px")
+        )
+        self.assertGreater(dragged_left, start["x"])
+
+        self.page.route(
+            "**/api/v1/projects",
+            lambda route: route.fulfill(
+                status=401,
+                json={"error": {"message": "expired", "code": "unauthorized"}},
+            ),
+        )
+        self.page.evaluate(
+            "() => document.querySelector('#refresh-button').click()"
+        )
+        expect(self.page.locator("#session-error")).to_be_visible()
+        expect(self.page.locator("#canvas-panel")).to_be_hidden()
+        self.page.mouse.up()
+        self.page.wait_for_timeout(700)
+        # The half-drag was cancelled with the panel: no command reached the
+        # server and no retained draft warns on leave.
+        after = self._server_layout(canvas_id, node_id)
+        self.assertAlmostEqual(after["x"], start["x"], delta=0.05)
+        self.assertAlmostEqual(after["y"], start["y"], delta=0.05)
+        blocked = self.page.evaluate(
+            """() => {
+              const event = new Event('beforeunload', { cancelable: true });
+              window.dispatchEvent(event);
+              return event.defaultPrevented;
+            }"""
+        )
+        self.assertFalse(blocked)
 
 
 class OrchestrationJourneyTest(unittest.TestCase):
