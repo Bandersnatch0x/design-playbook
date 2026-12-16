@@ -460,6 +460,12 @@
 
   // ---- mode: preview (clean) vs annotate (v9) ----
   function setMode(m, quiet) {
+    // Preview is prototype-only: an annotation draft popover left open from
+    // annotate would float above the canvas and intercept prototype clicks.
+    // Cancel the draft when entering preview (Escape does the same); the pick
+    // anchor itself arrives asynchronously, so a late one is ignored while the
+    // pin channel is already off.
+    if (m === "preview" && draftState) cancelDraft(false);
     mode = m;
     modePreviewBtn.setAttribute("aria-pressed", m === "preview" ? "true" : "false");
     modeAnnotateBtn.setAttribute("aria-pressed", m === "annotate" ? "true" : "false");
