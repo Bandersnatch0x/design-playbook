@@ -4372,6 +4372,11 @@ function releaseCanvasGestureWait() {
 
 // 面板或草稿离场后没有下一次指针事件可以结束手势：显式结束它并解除等待，
 // 否则等在采用前的保存会一直挂住 canvasInFlight，挡住后续保存与切画布。
+// 进行中的 move/resize 只改过内存文档、尚未在 pointerup 排队命令；这里有意
+// 丢弃这半程位移，不入队：调用方要么紧接着清空队列/释放草稿（项目切换、
+// 明确丢弃），要么保留的是一份会话已失效、没有写入或恢复入口的草稿；此刻
+// 排队会立刻被同一轮清理抹掉，或留下一个永远发不出的命令让离页警告失真。
+// 边界：只丢弃当前未提交的拖动位移；已排队的命令仍按既有保留/丢弃路径处理。
 function cancelCanvasGesture() {
   if (!canvasGesture) {
     releaseCanvasGestureWait();
@@ -4429,6 +4434,9 @@ function beginCanvasGesture(event) {
           origin: { ...node.layout },
         }
       : null;
+    // 没有可缩放的节点时不建立手势，也不会收到结束事件；先前手势留下的
+    // 等待方必须在此解除，否则等在采用前的保存/撤销会永远挂住。
+    if (canvasGesture === null) releaseCanvasGestureWait();
   } else {
     canvasGesture = {
       kind: "move",
@@ -4613,53 +4621,71 @@ async function canvasUndoRedo(verb) {
   if (!state.canvas || !state.canvasProject) return;
   const project = state.canvasProject;
   const canvas = state.canvas;
+  // 这份回答属于发起时的草稿：期间草稿被显式丢弃，结果就不能落到当前页面。
+  const draftEpoch = state.canvasDraftEpoch;
   if (state.canvasQueue.length > 0) await flushCanvasQueue();
+  // 保存或另一次撤销/重做在途时先等它落定：队列为空只说明“已发出”，而且
+  // 两次撤销同时发出会共用同一个服务端计数。等待期间状态可能变化，解除后
+  // 重新检查队列、归属与草稿代号；若又有人接上新的在途事务则继续等。
+  while (state.canvasInFlight) {
+    await state.canvasInFlight;
+    if (!state.canvas || !state.canvasProject) return;
+    if (draftEpoch !== state.canvasDraftEpoch) return;
+    if (!canvasTargetIsCurrent(project, canvas)) return;
+  }
   if (state.canvasQueue.length > 0) {
     announce("先处理未保存的编辑，再撤销。");
     return;
   }
   if (!canvasTargetIsCurrent(project, canvas)) return;
-  // 这份回答属于发起时的草稿：期间草稿被显式丢弃，结果就不能落到当前页面。
-  const draftEpoch = state.canvasDraftEpoch;
-  try {
-    const payload = await api(
-      ROUTES.canvasAction(project.projectId, canvas.canvasId, verb),
-      {
-        method: "POST",
-        body: {
-          operation: mutation(
-            newOperationId(),
-            { action: verb, canvasId: canvas.canvasId },
-            state.canvasCounter
-          ),
-        },
-      }
-    );
-    if (!canvasTargetIsCurrent(project, canvas)) return;
-    if (draftEpoch !== state.canvasDraftEpoch) return;
-    // 撤销/重做应答同样可以落在一次拖动中间：手势直接改内存文档，移动命令
-    // 要到 pointerup 才入队。此刻采用服务端文档会把进行中的位移改回撤销后
-    // 的布局，pointerup 再按手势起点算位移，拖动就会丢失或与撤销叠加。等
-    // 指针事务结束后再采用，让撤销后的文档 + 队列（含刚入队的移动命令）各
-    // 自生效一次；等待期间归属或草稿代号可能变化，解除后必须重查。
-    if (canvasGesture !== null) {
-      await waitForCanvasGestureEnd();
-      if (draftEpoch !== state.canvasDraftEpoch) return;
+  if (draftEpoch !== state.canvasDraftEpoch) return;
+  // 整个请求 + 手势等待 + 采用事务持有 canvasInFlight：后续点击/按键会先在
+  // 上面排到自己之后，撤销与重做因此有序，不会并发请求或同时采用。
+  const request = (async () => {
+    try {
+      const payload = await api(
+        ROUTES.canvasAction(project.projectId, canvas.canvasId, verb),
+        {
+          method: "POST",
+          body: {
+            operation: mutation(
+              newOperationId(),
+              { action: verb, canvasId: canvas.canvasId },
+              state.canvasCounter
+            ),
+          },
+        }
+      );
       if (!canvasTargetIsCurrent(project, canvas)) return;
+      if (draftEpoch !== state.canvasDraftEpoch) return;
+      // 撤销/重做应答同样可以落在一次拖动中间：手势直接改内存文档，移动命令
+      // 要到 pointerup 才入队。此刻采用服务端文档会把进行中的位移改回撤销后
+      // 的布局，pointerup 再按手势起点算位移，拖动就会丢失或与撤销叠加。等
+      // 指针事务结束后再采用，让撤销后的文档 + 队列（含刚入队的移动命令）各
+      // 自生效一次；等待期间归属或草稿代号可能变化，解除后必须重查。
+      if (canvasGesture !== null) {
+        await waitForCanvasGestureEnd();
+        if (draftEpoch !== state.canvasDraftEpoch) return;
+        if (!canvasTargetIsCurrent(project, canvas)) return;
+      }
+      failureNotes.clear(failure);
+      adoptCanvasPayload(payload);
+      setCanvasSaveState("saved");
+      announce(verb === "undo" ? "已撤销一步。" : "已重做一步。");
+    } catch (error) {
+      if (handleSessionFailure(error)) return;
+      if (!canvasTargetIsCurrent(project, canvas)) return;
+      if (error.status === 409) {
+        setCanvasSaveState("conflict");
+      } else {
+        failureNotes.show(failure, error, verb === "undo" ? "撤销" : "重做");
+      }
+    } finally {
+      if (state.canvasInFlight === request) state.canvasInFlight = null;
     }
-    failureNotes.clear(failure);
-    adoptCanvasPayload(payload);
-    setCanvasSaveState("saved");
-    announce(verb === "undo" ? "已撤销一步。" : "已重做一步。");
-  } catch (error) {
-    if (handleSessionFailure(error)) return;
-    if (!canvasTargetIsCurrent(project, canvas)) return;
-    if (error.status === 409) {
-      setCanvasSaveState("conflict");
-    } else {
-      failureNotes.show(failure, error, verb === "undo" ? "撤销" : "重做");
-    }
-  }
+  })();
+  state.canvasInFlight = request;
+  return await request;
 }
 
 function canvasKeydown(event) {
