@@ -6,7 +6,7 @@ been dispatched, what the bridge has accepted, the accepted sequence per target,
 the values an interrupt took with it, the 1500 ms deadline, and - since slice S5
 - the drain's decision plus the two flags that say whether the panel's batch is
 still the published one and whether a drain is walking. Slice S6 added the wire
-boundary: ``parse`` turns the four shapes ``pin_bridge.js`` posts into the events
+boundary: ``parse`` turns the five shapes ``pin_bridge.js`` posts into the events
 the panel and the store take, so no ``dpbVisualEdit*`` name is read outside it.
 Slice S3 moved that out
 of ``control.react.js``, and until this table the only thing that could
@@ -164,10 +164,15 @@ async function table() {
   // only the browser matrix would notice.
   eq(P.parse({ dpbVisualEditReady: wireReady.dpbVisualEditReady,
     dpbVisualEditSelection: wireSelection.dpbVisualEditSelection,
+    dpbVisualEditSelectionCleared: true,
     dpbVisualEditRejected: wireRejected.dpbVisualEditRejected,
     dpbVisualEditChange: wireChange.dpbVisualEditChange }),
     { type: "ready", response: wireReady.dpbVisualEditReady },
-    "parse: ready outranks the other three");
+    "parse: ready outranks the other four");
+  eq(P.parse({ dpbVisualEditSelection: wireSelection.dpbVisualEditSelection,
+    dpbVisualEditSelectionCleared: true }),
+    { type: "selection", selection: wireSelection.dpbVisualEditSelection, gesture: false },
+    "parse: selection outranks selection-cleared");
   eq(P.parse({ dpbVisualEditSelection: wireSelection.dpbVisualEditSelection,
     dpbVisualEditRejected: wireRejected.dpbVisualEditRejected,
     dpbVisualEditChange: wireChange.dpbVisualEditChange }),

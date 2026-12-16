@@ -382,7 +382,7 @@
           var key = event.key.toLowerCase();
           if (key !== "z" && key !== "y") return;
           var status = protocol.status();
-          if (!status.ready || status.stale || !selectedRef.current || protocol.hasRequest()) return;
+          if (!status.ready || status.stale || protocol.hasRequest()) return;
           event.preventDefault();
           replay(key === "y" || event.shiftKey ? "redo" : "undo");
         }

@@ -90,6 +90,64 @@ def test_visual_history_shortcuts_replay_only_in_active_editor(editor_page, modi
     expect(target).to_have_css("background-color", "rgb(9, 9, 9)")
 
 
+@pytest.mark.parametrize("modifier", ["Control", "Meta"])
+def test_visual_history_shortcuts_replay_after_selection_cleared(editor_page, modifier):
+    from playwright.sync_api import expect
+
+    page = editor_page
+    proto = page.frame_locator("iframe.dpb-proto-frame")
+    target = proto.locator("#panel-title")
+    original = target.evaluate("el => getComputedStyle(el).backgroundColor")
+    target.evaluate("el => el.click()")
+    page.keyboard.press("Escape")
+    page.locator("#dpb-tab-visual").click()
+    field = page.locator('.dpb-react-field[data-property="background-color"] input')
+    expect(field).to_be_enabled()
+
+    # Record what the panel posts into the frame, so the assertions read the
+    # wire rather than only the DOM side effect it causes.
+    proto.locator("body").evaluate("""() => {
+      window.__dpbWire = [];
+      window.addEventListener("message", (event) => {
+        if (event.data && event.data.dpbVisualEdit) window.__dpbWire.push(event.data.dpbVisualEdit);
+      });
+    }""")
+    def wire():
+        return proto.locator("body").evaluate("() => window.__dpbWire.slice()")
+
+    field.fill("rgb(9, 9, 9)")
+    count = page.locator("#dpb-visual-count")
+    expect(count).to_have_text("1")
+    sent = [m for m in wire() if m.get("type") == "set-style"]
+    assert len(sent) == 1 and sent[0]["replay"] is False, sent
+    selector = sent[0]["selector"]
+
+    # Leaving pin mode clears the frame selection, and the parent drops it too.
+    page.locator("#dpb-draw-toggle").click()
+    page.locator("#dpb-draw-toggle").click()
+    expect(page.locator(".dpb-react-field input")).to_have_count(0)
+
+    def replay(shortcut, pending, color):
+        before = len(wire())
+        page.locator(".dpb-react-actions button:not([disabled])").first.focus()
+        page.keyboard.press(f"{modifier}+{shortcut}")
+        expect(count).to_have_text(str(pending))
+        expect(target).to_have_css("background-color", color)
+        messages = wire()[before:]
+        assert len(messages) == 1, messages
+        message = messages[0]
+        assert message["type"] == "set-style", message
+        assert message["replay"] is True, message
+        assert message["selector"] == selector, message
+        assert message["property"] == "background-color", message
+        assert message["changes"] == [{"property": "background-color", "value": message["value"]}], message
+
+    replay("z", 0, original)
+    for redo in ("Shift+z", "y"):
+        replay(redo, 1, "rgb(9, 9, 9)")
+        replay("z", 0, original)
+
+
 def test_muted_approve_dot_never_pulses(editor_page):
     from playwright.sync_api import expect
 
