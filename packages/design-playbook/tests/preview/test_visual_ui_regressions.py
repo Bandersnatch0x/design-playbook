@@ -679,11 +679,16 @@ def test_preview_mode_clears_selection_overlay_and_restores_prototype_clicks(edi
     expect(target).to_have_class(re.compile(r"\bdpb-visual-edit-selected\b"))
     overlay = proto.locator("#dpb-selection-overlay")
     toolbar = proto.locator("#dpb-text-toolbar")
+    popover = page.locator("#dpb-anno-popover")
     expect(overlay).to_be_visible()
     expect(toolbar).to_be_visible()
     assert target.evaluate("el => el.dataset.clicks || '0'") == "0"
+    # The pick posts its anchor from the frame and the parent opens the draft
+    # popover asynchronously; wait for it before Escape so the cancel is not
+    # racing an opening that has not landed yet.
+    expect(popover).to_be_visible()
     page.keyboard.press("Escape")
-    expect(page.locator("#dpb-anno-popover")).to_be_hidden()
+    expect(popover).to_be_hidden()
     proto.locator(".dpb-tb-color-btn").click()
     picker = proto.locator("#dpb-color-picker")
     expect(picker).to_have_class(re.compile(r"\bis-open\b"))
@@ -693,6 +698,7 @@ def test_preview_mode_clears_selection_overlay_and_restores_prototype_clicks(edi
     expect(page.locator("#dpb-mode-preview")).to_have_attribute("aria-pressed", "true")
     expect(overlay).to_be_hidden()
     expect(toolbar).to_be_hidden()
+    expect(popover).to_be_hidden()
     expect(picker).not_to_have_class(re.compile(r"\bis-open\b"))
     assert target.evaluate(
         "el => el.classList.contains('dpb-visual-edit-selected')") is False
@@ -755,6 +761,55 @@ def test_preview_mode_clears_selection_overlay_and_restores_prototype_clicks(edi
         "() => JSON.parse(document.getElementById('dpb-anchors-json').value || '[]')"
     )
     assert [a.get("selector") for a in anchors] == ["#pick-target"]
+
+
+def test_switching_to_preview_closes_an_open_annotation_draft_overlay(editor_page):
+    """Preview is prototype-only: an open annotation draft surface closes.
+
+    The draft popover opens asynchronously after the bridge posts its anchor.
+    If it is still open when preview starts, it floats above the canvas and
+    covers prototype controls; entering preview must cancel the draft like
+    Escape does so clicks reach the prototype again.
+    """
+    from playwright.sync_api import expect
+
+    page = editor_page
+    proto = page.frame_locator("iframe.dpb-proto-frame")
+    proto.locator("body").evaluate(
+        """body => {
+          const make = (id, label) => {
+            const button = document.createElement('button');
+            button.id = id;
+            button.type = 'button';
+            button.textContent = label;
+            button.style.cssText = 'display:block;margin:12px 0;padding:8px 16px';
+            button.onclick = () => {
+              button.dataset.clicks = String(Number(button.dataset.clicks || '0') + 1);
+            };
+            button.addEventListener('click', e => {
+              button.dataset.prevented = String(e.defaultPrevented);
+            });
+            body.appendChild(button);
+          };
+          make('draft-target', 'Draft target');
+          make('below-target', 'Below');
+        }"""
+    )
+    target = proto.locator("#draft-target")
+    below = proto.locator("#below-target")
+    popover = page.locator("#dpb-anno-popover")
+
+    target.click()
+    expect(popover).to_be_visible()
+    expect(target).to_have_class(re.compile(r"\bdpb-visual-edit-selected\b"))
+
+    page.locator("#dpb-mode-preview").click()
+    expect(page.locator("#dpb-mode-preview")).to_have_attribute("aria-pressed", "true")
+    expect(popover).to_be_hidden()
+
+    below.click()
+    expect(below).to_have_attribute("data-clicks", "1")
+    expect(below).to_have_attribute("data-prevented", "false")
 
 
 def test_preview_clears_parent_selection_and_float_layer_focus(editor_page):
