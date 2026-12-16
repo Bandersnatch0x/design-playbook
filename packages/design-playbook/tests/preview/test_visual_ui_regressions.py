@@ -133,10 +133,11 @@ def test_visual_history_shortcuts_replay_after_selection_cleared(editor_page, mo
         page.keyboard.press(f"{modifier}+{shortcut}")
         expect(count).to_have_text(str(pending))
         expect(target).to_have_css("background-color", color)
-        messages = wire()[before:]
+        # The panel pings the frame on a 1 s interval; only the replay's
+        # set-style is under test here.
+        messages = [m for m in wire()[before:] if m.get("type") == "set-style"]
         assert len(messages) == 1, messages
         message = messages[0]
-        assert message["type"] == "set-style", message
         assert message["replay"] is True, message
         assert message["selector"] == selector, message
         assert message["property"] == "background-color", message
